@@ -1,0 +1,8 @@
+*.nosync/
+.toolchain.nosync/
+local.properties
+build/
+*.apk
+.DS_Store
+*.keystore
+*.jks
