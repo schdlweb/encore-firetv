@@ -64,6 +64,7 @@ import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
 import app.encore.tv.BuildConfig
+import app.encore.tv.addon.Languages
 import app.encore.tv.addon.Meta
 import app.encore.tv.addon.SearchService
 import app.encore.tv.addon.StreamItem
@@ -176,15 +177,28 @@ fun SearchScreen(state: AppState) {
     var dictating by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { runCatching { firstKey.requestFocus() } }
     // Results as you type: a short pause after the last letter, then search.
-    LaunchedEffect(query) {
+    var providerFailed by remember { mutableStateOf(false) }
+    LaunchedEffect(query.trim()) {
         val q = query.trim()
-        if (q.length < 2) { state.searchResults = emptyList(); state.searchedFor = ""; return@LaunchedEffect }
-        if (q == state.searchedFor) return@LaunchedEffect
+        searching = false
+        if (q == state.searchedFor && q.length >= 2) return@LaunchedEffect
+        providerFailed = false
+        state.searchedFor = ""
+        state.searchResults = emptyList()
+        if (q.length < 2) return@LaunchedEffect
         delay(300)
         searching = true
-        state.searchResults = SearchService.search(q)
-        state.searchedFor = q
-        searching = false
+        try {
+            SearchService.search(q) { sections, failed ->
+                if (state.searchQuery.trim() == q) {
+                    state.searchResults = sections
+                    providerFailed = failed
+                }
+            }
+            if (!providerFailed && state.searchQuery.trim() == q) state.searchedFor = q
+        } finally {
+            searching = false
+        }
     }
     WithSideNav(state, onRight = { runCatching { firstKey.requestFocus() } }, active = !dictating) { Box(Modifier.fillMaxSize().onPreviewKeyEvent { e ->
         // If the remote's microphone/search key reaches the app, go straight to voice.
@@ -223,6 +237,9 @@ fun SearchScreen(state: AppState) {
             LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 40.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
                 if (query.trim().length < 2) item {
                     Text("Movies, shows and anime", color = Theme.textTertiary, fontSize = 15.sp, modifier = Modifier.padding(start = 8.dp, top = 8.dp))
+                }
+                if (providerFailed) item {
+                    Text("Some search services are unavailable. Try again shortly.", color = Theme.textSecondary)
                 }
                 if (!searching && results.isEmpty() && query.trim().length >= 2 && state.searchedFor == query.trim()) item {
                     Text("No results for “${query.trim()}”.", color = Theme.textSecondary, modifier = Modifier.padding(start = 8.dp, top = 8.dp))
@@ -393,9 +410,28 @@ fun StreamsScreen(state: AppState, meta: Meta, video: Video?) {
                 error != null -> Centered(error!!)
                 list == null -> Centered("Finding streams…")
                 list.isEmpty() -> Centered("No playable streams")
-                else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(list) { s ->
-                        StreamListRow(s, state.streamFailure(s), onClick = { state.requestPlay(meta, video, s, list) })
+                else -> {
+                    val selected = remember { FocusRequester() }
+                    val first = remember(list) {
+                        val last = state.watch.streamChoice(meta.id)
+                        list.indexOfFirst { last?.matches(it) == true }.coerceAtLeast(0)
+                    }
+                    val scroll = androidx.compose.foundation.lazy.rememberLazyListState(first)
+                    var chosen by remember(list) { mutableStateOf(first) }
+                    val waiting = state.playStatus != null
+                    LaunchedEffect(waiting, list) {
+                        if (!waiting) {
+                            if (scroll.layoutInfo.visibleItemsInfo.none { it.index == chosen }) scroll.scrollToItem(chosen)
+                            selected.focusWhenReady()
+                        }
+                    }
+                    LazyColumn(state = scroll, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(list.size) { i ->
+                            val s = list[i]
+                            StreamListRow(s, state.streamFailure(s),
+                                modifier = if (i == chosen) Modifier.focusRequester(selected) else Modifier,
+                                onClick = { chosen = i; state.requestPlay(meta, video, s, list) })
+                        }
                     }
                 }
             }
@@ -409,16 +445,20 @@ fun StreamsScreen(state: AppState, meta: Meta, video: Video?) {
 fun SettingsScreen(state: AppState) {
     val s = state.settings
     var url by remember { mutableStateOf(s.manifestUrl) }
-    var audio by remember { mutableStateOf(s.preferredAudioLanguages) }
-    var subs by remember { mutableStateOf(s.subtitleLanguage) }
     fun onOff(b: Boolean) = if (b) "On" else "Off"
     val catalogs = remember(state.manifest) { state.browsableCatalogs }
     val firstSetting = remember { FocusRequester() }
     val page = remember { FocusRequester() }
-    LaunchedEffect(Unit) { firstSetting.focusWhenReady() }
+    // Back from picking languages, that setting has focus rather than the first one.
+    val back = remember { state.languagePicked.also { state.languagePicked = null } }
+    val languages = remember { FocusRequester() }
+    LaunchedEffect(Unit) { (if (back == null) firstSetting else languages).focusWhenReady() }
+    fun names(list: String, none: String) = Languages.chosen(list).joinToString(", ", transform = ::languageLabel).ifEmpty { none } + "  ›"
 
     WithSideNav(state, onRight = { runCatching { page.requestFocus() } }) {
         LazyColumn(
+            state = androidx.compose.foundation.lazy.rememberLazyListState(when (back) { true -> 2; false -> 3; null -> 0 }),
+            modifier =
             // Back from the sidebar, the setting you were on gets focus again. No fallback to the first
             // setting: scrolled away it isn't there, and asking for it crashes.
             Modifier.fillMaxSize().focusRequester(page).focusRestorer(),
@@ -443,22 +483,15 @@ fun SettingsScreen(state: AppState) {
                 GlassCard("Audio") {
                     ListRow("Prefer the original language", "Japanese for anime, Korean for K-dramas… (Wikidata)", onOff(s.preferOriginalAudio),
                         { s.preferOriginalAudio = !s.preferOriginalAudio })
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        TvTextField(audio, { audio = it }, "Preferred audio languages, e.g. jpn,eng", Modifier.weight(1f),
-                            onDone = { s.preferredAudioLanguages = audio.trim() })
-                        Spacer(Modifier.width(10.dp))
-                        Pill("Save", { s.preferredAudioLanguages = audio.trim() })
-                    }
+                    ListRow(if (s.preferOriginalAudio) "Otherwise prefer" else "Preferred languages", "Tried in order",
+                        names(s.preferredAudioLanguages, "The file's default"), { state.open(Screen.LanguagePick(audio = true)) },
+                        if (back == true) Modifier.focusRequester(languages) else Modifier)
                 }
             }
             item {
                 GlassCard("Subtitles") {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        TvTextField(subs, { subs = it }, "Subtitle language, e.g. eng (empty = off)", Modifier.weight(1f),
-                            onDone = { s.subtitleLanguage = subs.trim() })
-                        Spacer(Modifier.width(10.dp))
-                        Pill("Save", { s.subtitleLanguage = subs.trim() })
-                    }
+                    ListRow("Language", null, names(s.subtitleLanguage, "None"), { state.open(Screen.LanguagePick(audio = false)) },
+                        if (back == false) Modifier.focusRequester(languages) else Modifier)
                     ListRow("Encore Sans", "The Mac app's subtitle font", onOff(s.encoreSans), { s.encoreSans = !s.encoreSans })
                     Text(if (s.encoreSans) "Styled (ASS) subtitles keep their own fonts, and use it when one is missing."
                         else "Styled (ASS) subtitles keep their own fonts.", color = Theme.textTertiary, fontSize = 12.sp)
@@ -565,6 +598,45 @@ private fun JellyfinSettings(state: AppState) {
     }
 }
 
+
+// MARK: Preferred languages
+
+private fun languageLabel(code: String) = app.encore.tv.player.languageName(Languages.main(code) ?: code)
+
+@Composable
+fun LanguagePickScreen(state: AppState, audio: Boolean) {
+    val s = state.settings
+    val list = if (audio) s.preferredAudioLanguages else s.subtitleLanguage
+    val chosen = Languages.chosen(list)
+    // The order stays as it was on opening: a row that moved when pressed would take the highlight along.
+    val codes = remember {
+        val now = Languages.chosen(list)
+        (if (audio) emptyList() else listOf("")) + now + Languages.common.filter { c -> now.none { Languages.same(it, c) } }
+    }
+    val first = remember { if (audio || chosen.isEmpty()) 0 else 1 }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { state.languagePicked = audio; focus.focusWhenReady() }
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 150.dp, end = 150.dp, top = 40.dp, bottom = 48.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        item {
+            Column(Modifier.padding(bottom = 10.dp)) {
+                Text(if (audio) "Audio Languages" else "Subtitle Language", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+                Text(if (audio) "OK adds or removes a language. They're tried in the order you add them." else "OK picks a language.",
+                    color = Theme.textTertiary, fontSize = 12.sp)
+            }
+        }
+        itemsIndexed(codes, key = { _, c -> c }) { i, c ->
+            val at = if (c.isEmpty()) (if (chosen.isEmpty()) 0 else -1) else chosen.indexOfFirst { Languages.same(it, c) }
+            ListRow(if (c.isEmpty()) "None" else languageLabel(c), if (c.isEmpty()) "Only subtitles the file turns on by itself" else null,
+                when { at < 0 -> null; audio && chosen.size > 1 -> "${at + 1}"; else -> "✓" },
+                { if (audio) s.preferredAudioLanguages = Languages.toggled(c, s.preferredAudioLanguages) else { s.subtitleLanguage = c; state.back() } },
+                if (i == first) Modifier.focusRequester(focus) else Modifier)
+        }
+    }
+}
 
 // MARK: Home Rows (its own screen: an AIOStreams manifest can have 50+ catalogs)
 

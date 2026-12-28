@@ -8,9 +8,11 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.encore.tv.addon.AddonClient
+import app.encore.tv.addon.AnimeBackdrops
 import app.encore.tv.addon.AnimeInfo
 import app.encore.tv.addon.CatalogDef
 import app.encore.tv.addon.EpisodeMatcher
+import app.encore.tv.addon.FreshArtwork
 import app.encore.tv.addon.Manifest
 import app.encore.tv.addon.Meta
 import app.encore.tv.addon.StreamItem
@@ -26,6 +28,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -40,6 +43,8 @@ sealed class Screen {
     data object Library : Screen()
     data object Settings : Screen()
     data object HomeRows : Screen()
+    /** Preferred languages: for audio (several, in order), or for subtitles (one). */
+    data class LanguagePick(val audio: Boolean) : Screen()
     data class Detail(val preview: Meta) : Screen()
     data class Streams(val meta: Meta, val video: Video?) : Screen()
 }
@@ -57,6 +62,7 @@ data class PlayStatus(
     val streams: List<StreamItem> = emptyList(),
     /** Going on to the next episode from the player. */
     val comingUp: Boolean = false,
+    val choosing: Boolean = false,
 ) {
     val label get() = video?.label?.let { "${meta.name} · $it" } ?: meta.name
 }
@@ -66,10 +72,9 @@ data class PlaybackRequest(
     val video: Video?,
     val stream: StreamItem,
     val url: String,
-    val alternatives: List<StreamItem>,
+    val list: StreamList,
     val startAt: Double?,
     val subtitles: List<SubtitleItem>,
-    val matcher: EpisodeMatcher,
     /** Audio languages to prefer, every spelling (original language first when that setting is on). */
     val audioLanguages: List<String> = emptyList(),
     /** Set while the original language isn't known yet: [audioLanguages] goes by a guess until this answers. */
@@ -81,20 +86,34 @@ data class PlaybackRequest(
     /** A short message to show when the player opens ("Reconnecting…"). */
     val notice: String? = null,
     val comingUp: Boolean = false,
-    /**
-     * One per time Play leads to the player; recovering from a cutoff keeps it. A prepared next episode
-     * can replace this one within a single frame, so the player screen is told apart by it.
-     */
+    val replacing: Boolean = false,
+    val stereoRetry: Boolean = false,
+    val paused: Boolean = false,
+    val speed: Float = 1f,
+    /** Each new decoder needs its own controls, track state and surface. */
     val session: Int = 0,
-)
+) {
+    val alternatives: List<StreamItem> get() = list.streams
+    val matcher: EpisodeMatcher get() = list.matcher
+}
+
+/** The streams to switch between. Resuming on last time's stream starts before they're all known. */
+@androidx.compose.runtime.Stable
+class StreamList(streams: List<StreamItem>, matcher: EpisodeMatcher) {
+    var streams by mutableStateOf(streams)
+    var matcher by mutableStateOf(matcher)
+}
+
+/** Where a player had got to, for the one that takes over. */
+class Handoff(val positionMs: Long, val paused: Boolean, val speed: Float)
 
 class PreparedStreams(val streams: List<StreamItem>, val matcher: EpisodeMatcher)
 
 @androidx.compose.runtime.Stable
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 /** The app's state and actions: addon, Home rows, navigation and Play (port of AppState). */
-/** How long one stream's check may take before the next pick may go first. */
-private const val SLOW_CHECK_MS = 3_000L
+/** How long a stream that's ready waits for a better one still being checked (as on the Mac). */
+private const val STREAM_PATIENCE_MS = 1_000L
 
 class AppState(private val app: Application) : AndroidViewModel(app) {
     val profiles = ProfileStore(app)
@@ -133,6 +152,8 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
     }
     /** "row key|title id" of the card focused last on Home; null = the hero. */
     var homeFocusKey: String? = null
+    /** The languages page was opened from Settings, for audio (true) or subtitles: Back returns to that setting. */
+    var languagePicked: Boolean? = null
     var searchQuery by mutableStateOf("")
     var searchResults by mutableStateOf<List<app.encore.tv.addon.SearchService.Section>>(emptyList())
     var searchedFor = ""
@@ -156,14 +177,15 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
     var playerShowing by mutableStateOf(false)
 
     /** For the test copy of the app: plays [url] as a made-up film. */
-    fun playTest(url: String, file: String?, language: String? = null, languageMs: Long = 0) {
+    fun playTest(url: String, file: String?, language: String? = null, languageMs: Long = 0, alternate: String? = null) {
         profile = profiles.profiles.firstOrNull() ?: Profile(id = "test", name = "Test", color = 0)
         val meta = Meta(id = "test", type = "movie", name = "Test Film", releaseInfo = "2026", description = "A test pattern.")
-        val stream = StreamItem("Test", null, null, url, null, null, null, null, file, null, emptyMap())
+        val stream = StreamItem("Test", null, null, url, null, null, null, null, file, 1L, emptyMap())
         playerShowing = false
-        playback = PlaybackRequest(meta, null, stream, url, listOf(stream), null, emptyList(), EpisodeMatcher(null, null, emptyList()),
+        val alternatives = listOfNotNull(stream, alternate?.let { stream.copy(name = "Alternate", url = it, videoSize = 1L) })
+        playback = PlaybackRequest(meta, null, stream, url, StreamList(alternatives, EpisodeMatcher.NONE), null, emptyList(),
             audioLanguages = if (language != null) Languages.codes("eng") else emptyList(),
-            languageLookup = language?.let { l -> viewModelScope.async { delay(languageMs); l } })
+            languageLookup = language?.let { l -> viewModelScope.async { delay(languageMs); l } }, session = ++playSessions)
     }
 
     private var playJob: Job? = null
@@ -179,19 +201,28 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
 
     // MARK: Profiles
 
+    private var opening: Job? = null
     fun selectProfile(p: Profile) {
-        if (profile != null) watch.flushNow()
+        opening?.cancel()
+        opening = viewModelScope.launch {
+            if (profile != null) watch.flushNow()
+            val library = withContext(WatchStore.storage) { WatchStore(app, viewModelScope, p.id) }
+            activate(p, library)
+        }
+    }
+
+    private fun activate(p: Profile, library: WatchStore) {
         generation++
         connecting = false; skippedConnecting = false
         cancelPlay()
         playback = null
         client = null; manifest = null; manifestError = null; rows = emptyList(); heroes = emptyList(); ambientImage = null
-        homeFocusKey = null; rowLists.clear(); detailLists.clear(); detailFocus.clear(); searchQuery = ""; searchResults = emptyList()
+        homeFocusKey = null; rowLists.clear(); detailLists.clear(); detailFocus.clear(); searchQuery = ""; searchedFor = ""; searchResults = emptyList()
         runCatching { viewModelScope.launch { homeList.scrollToItem(0) } }
         clearLookups()
         stack.clear(); stack.add(Screen.Home)
         settings = Settings(app, p.id)
-        watch = WatchStore(app, viewModelScope, p.id)
+        watch = library
         val secrets = Secrets(app, p.id)
         simkl = SimklSync(settings, secrets, viewModelScope)
         jellyfin = JellyfinSync(settings, secrets, watch)
@@ -203,15 +234,18 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
         if (url.isNotEmpty()) connect(url)
     }
 
-    /** A new profile starts with the addon of the profile used last, so it isn't typed again. */
-    fun createProfile(name: String, password: String?): Profile {
-        val inherited = profiles.lastUsed?.let { Settings(app, it).manifestUrl } ?: ""
+    val canShareAddon get() = profiles.profiles.any { it.id == profiles.lastUsed && !it.hasPassword }
+
+    /** An opted-in profile starts with the addon of the profile used last, so it isn't typed again. */
+    fun createProfile(name: String, password: String?, shareAddon: Boolean = false): Profile {
+        val inherited = if (shareAddon && canShareAddon) profiles.lastUsed?.let { Settings(app, it).manifestUrl }.orEmpty() else ""
         val p = profiles.create(name, password)
         if (inherited.isNotEmpty()) Settings(app, p.id).manifestUrl = inherited
         return p
     }
 
     fun signOut() {
+        opening?.cancel()
         if (profile != null) watch.flushNow()
         generation++
         connecting = false; skippedConnecting = false
@@ -238,12 +272,23 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
 
     fun pullSyncSoon() { if (profile != null) viewModelScope.launch { pullSync() } }
 
-    private suspend fun pullSync() {
+    private var pulling: Job? = null
+    private fun pullSync() {
+        if (pulling?.isActive == true || client == null || playback != null) return
+        pulling = viewModelScope.launch { syncCurrent() }
+    }
+
+    private suspend fun syncCurrent() {
         if (client == null || playback != null) return
         val gen = generation
         val metaFor: suspend (String, String) -> Meta? = { type, id -> if (gen == generation) fullMeta(type, id) else null }
+        val service = simkl
+        val library = watch
         runCatching { jellyfin.pull(metaFor) }
-        runCatching { simkl.pull(watch, metaFor) }
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        if (gen != generation) return
+        runCatching { service.pull(library, metaFor) }
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
         if (gen == generation) refreshNextUp()
     }
 
@@ -366,11 +411,22 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
                 val m = c.manifest()
                 if (!current()) return@launch
                 skippedConnecting = false
+                clearLookups()
                 settings.manifestUrl = url.trim()
                 client = c
                 manifest = m
+                FreshArtwork.busy = { playback != null || playStatus != null }
+                // The anime entry first; some (films especially) only have a backdrop as a movie or series.
+                AnimeBackdrops.lookup = { mal ->
+                    withContext(Dispatchers.Main) {
+                        listOf("anime", "movie", "series").firstNotNullOfOrNull { type ->
+                            fullMeta(type, "mal:$mal")?.background?.takeIf { it.isNotEmpty() }
+                        } ?: AnimeBackdrops.anilistBanner(mal)
+                    }
+                }
                 loadRows()
                 pullSync()
+                listContinueWatching(c)
             } catch (e: Exception) {
                 if (!current()) return@launch
                 manifestError = "Couldn't load the manifest: ${e.message ?: e.javaClass.simpleName}"
@@ -381,15 +437,31 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun disconnect() {
+        connectAttempt++
+        connecting = false
+        skippedConnecting = false
+        manifestError = null
+        heroes = emptyList()
+        ambientImage = null
         settings.manifestUrl = ""
         client = null; manifest = null; rows = emptyList()
         clearLookups()
     }
 
     private fun clearLookups() {
+        cancelReplacement()
+        pulling?.cancel()
+        pulling = null
+        cancelRows()
         nextUpJob?.cancel(); nextUpAt = 0; nextUpKey = null
         nextPrepJob?.cancel()
-        metaFetches.values.forEach { it.cancel() }
+        prewarmJob?.cancel()
+        cancelPlay()
+        prepared.values.toList().forEach { it.first.cancel() }
+        subtitleFetches.values.toList().forEach { it.first.cancel() }
+        checking.values.toList().forEach { it.cancel() }
+        checking.clear()
+        metaFetches.values.toList().forEach { it.cancel() }
         metaFetches.clear(); metaCache.clear(); partialMeta.clear()
         prepared.clear(); probed.clear(); subtitleFetches.clear(); streamFailures.clear()
     }
@@ -402,6 +474,12 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
             return all.sortedBy { c -> order.indexOf(c.key).let { if (it < 0) order.size + all.indexOf(c) else it } }
         }
 
+    private var revision = 0
+    private fun cancelRows() {
+        revision++
+        rowJobs.values.toList().forEach { it.cancel() }
+        rowJobs.clear()
+    }
     private val rowJobs = HashMap<String, Deferred<Unit>>()
 
     /**
@@ -411,30 +489,24 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
      */
     fun loadRows() {
         if (client == null) return
-        val gen = generation
+        cancelRows()
         val hidden = settings.hiddenRows
         val catalogs = browsableCatalogs.filter { it.key !in hidden }
-        rowJobs.clear()
         rows = catalogs.map { Row(it) }
         heroes = emptyList()
-        val first = catalogs.take(4).map { ensureRow(it.key) }
-        // The carousel: up to 3 titles with backdrops from each of the first rows, 6 in all,
-        // then their full metadata for logos and cast.
-        viewModelScope.launch {
-            first.forEach { runCatching { it?.await() } }
-            if (gen != generation) return@launch
-            val picked = mutableListOf<Meta>()
-            for (r in rows) {
-                picked += r.items.filter { it.background != null && picked.none { p -> p.id == it.id } }.take(3)
-                if (picked.size >= 6) break
-            }
-            heroes = picked.take(6)
-            if (ambientImage == null) ambientImage = heroes.firstOrNull()?.background
-            // Each as it arrives: one slow title doesn't hold up the others' logos.
-            for (h in heroes) launch {
-                val full = fullMeta(h.type, h.id) ?: return@launch
-                if (gen == generation) heroes = heroes.map { if (it.id == h.id) it.mergedWith(full) else it }
-            }
+        ambientImage = null
+        catalogs.take(4).forEach { ensureRow(it.key) }
+    }
+
+    private fun appendHeroes(cat: CatalogDef, items: List<Meta>, version: Int) {
+        if (heroes.size >= 6 || rows.take(4).none { it.catalog.key == cat.key }) return
+        val added = items.asSequence().filter { m -> m.background != null && heroes.none { it.id == m.id } }
+            .distinctBy { it.id }.take(minOf(3, 6 - heroes.size)).toList()
+        heroes = heroes + added
+        if (ambientImage == null) ambientImage = heroes.firstOrNull()?.background
+        for (h in added) viewModelScope.launch {
+            val full = fullMeta(h.type, h.id) ?: return@launch
+            if (version == revision) heroes = heroes.map { if (it.id == h.id) it.mergedWith(full) else it }
         }
     }
 
@@ -443,18 +515,19 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
         rowJobs[key]?.let { return it }
         val c = client ?: return null
         val cat = rows.firstOrNull { it.catalog.key == key }?.catalog ?: return null
-        val gen = generation
+        val gen = revision
         val job = viewModelScope.async {
             // A timeout or rate limit (an addon behind AIOStreams having a bad moment) gets two more
             // tries, 15 s and 45 s later, before the row is listed as broken.
             var result = runCatching { c.catalog(cat) }
             for (wait in listOf(15_000L, 45_000L)) {
                 val why = result.exceptionOrNull()?.message ?: break
-                if (!isTransient(why) || gen != generation) break
+                if (!isTransient(why) || gen != revision) break
                 delay(wait)
                 result = runCatching { c.catalog(cat) }
             }
-            if (gen != generation) return@async
+            if (gen != revision) return@async
+            result.getOrNull()?.let { appendHeroes(cat, it, gen) }
             rows = rows.map { r ->
                 if (r.catalog.key != key) r
                 else result.fold({ r.copy(items = it, loading = false, error = null) }, { r.copy(error = it.message, loading = false) })
@@ -530,9 +603,10 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
             val base = try { c.meta(type, id) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { null }
                 ?: return@async metaCache[key]?.meta
             partialMeta[key] = base
-            val (filled, complete) = AnimeInfo.addingMissingSeasons(base, c)
-            val m = withTimeoutOrNull(2000) { AnimeInfo.withAirTimes(filled) } ?: filled
-            // A season that didn't come in time is asked for again in two minutes.
+            val (filled, seasoned) = AnimeInfo.addingMissingSeasons(base, c)
+            val (m, timed) = withTimeoutOrNull(2000) { AnimeInfo.withAirTimes(filled) } ?: (filled to false)
+            val complete = seasoned && timed
+            // A season or the air times didn't come: asked for again in two minutes.
             metaCache[key] = CachedMeta(m, System.currentTimeMillis() + if (complete) 3600_000 else 120_000)
             m
         }
@@ -549,6 +623,7 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
     /** Marked for 30 minutes: long enough to come back to the list, short enough that a source still getting ready isn't marked for good. */
     fun noteStreamFailed(s: StreamItem, reason: String) {
         if (reason.contains("cancel", ignoreCase = true)) return
+        s.url?.let { probed.remove(it) }
         val now = System.currentTimeMillis()
         streamFailures.entries.filter { now - it.value.second > FAILURE_MEMORY_MS }.map { it.key }.forEach { streamFailures.remove(it) }
         s.failureKeys.forEach { streamFailures[it] = reason to now }
@@ -567,7 +642,19 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
 
     fun isStarting(videoId: String) = playStatus?.let { !it.failed && (it.video?.id ?: it.meta.id) == videoId } == true
 
+    fun choosePendingStream() {
+        val current = playStatus ?: return
+        if (current.streams.none { it.isPlayable }) return
+        cancelPlay()
+        playStatus = current.copy(failed = true, choosing = true, message = "Choose a stream", detail = null)
+    }
+
     fun cancelPlay() {
+        if (playStatus != null) {
+            prewarmJob?.cancel()
+            checking.values.toList().forEach { it.cancel() }
+            checking.clear()
+        }
         playJob?.cancel(); playJob = null; playStatus = null
     }
 
@@ -585,10 +672,58 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
             val extras = extras(meta, video)
             val matcher = runCatching { preparedStreams(meta, video).await().matcher }.getOrDefault(EpisodeMatcher.NONE)
             when (val r = check(stream)) {
-                is StreamProbe.Result.Playable -> play(meta, video, stream, r.url, alternatives, matcher, extras)
+                is StreamProbe.Result.Playable -> play(meta, video, stream, r.url, StreamList(alternatives, matcher), extras)
                 is StreamProbe.Result.Failed -> playStatus = PlayStatus(meta, video, true, "That stream didn't work", r.reason, streams = alternatives)
                 is StreamProbe.Result.Unreachable -> playStatus = PlayStatus(meta, video, true, "That stream didn't work", r.reason, streams = alternatives)
             }
+        }
+    }
+
+    private fun rightFile(s: StreamItem, matcher: EpisodeMatcher) = !matcher.isMismatch(s) && !s.looksLikeExtra
+
+    /**
+     * Resuming: Play picks the stream this video last played on, so that one is checked while the list
+     * is still on its way. True if it's playing; the list then only fills in the Streams menu. False if
+     * the list is in first, or the old link is dead.
+     */
+    private suspend fun playLastStream(meta: Meta, video: Video?, list: Deferred<PreparedStreams>, extras: Extras, comingUp: Boolean): Boolean {
+        val last = watch.streamChoice(meta.id)?.takeIf { it.trusted && it.videoId == (video?.id ?: meta.id) }?.stream ?: return false
+        val key = last.url ?: return false
+        if (list.isCompleted || streamFailure(last) != null) return false
+        // Not checkNow: a link from last time that has expired doesn't count against the stream. If the
+        // list comes first, its check of the same link joins this one.
+        val probe = checking[key] ?: viewModelScope.async {
+            StreamProbe.check(last).also { if (it is StreamProbe.Result.Playable) probed[key] = it.url to System.currentTimeMillis() }
+        }.also { task ->
+            checking[key] = task
+            task.invokeOnCompletion { viewModelScope.launch { checking.remove(key, task) } }
+        }
+        val url = select<String?> {
+            probe.onAwait { (it as? StreamProbe.Result.Playable)?.url }
+            list.onJoin { null }
+        } ?: return false
+        val streams = StreamList(listOf(last), EpisodeMatcher.NONE)
+        viewModelScope.launch {
+            val found = runCatching { list.await() }.getOrNull() ?: return@launch
+            streams.matcher = found.matcher
+            val all = order(found.streams, found.matcher, meta, video, null)
+            streams.streams = if (all.any { it.url == key }) all else listOf(last) + all
+        }
+        play(meta, video, last, url, streams, extras, comingUp)
+        return true
+    }
+
+    /** At launch, once Home has had its turn: the stream lists of the first few in Continue Watching, one after another. */
+    private fun listContinueWatching(c: AddonClient) = viewModelScope.launch {
+        delay(5_000)
+        for (entry in watch.continueRow.take(3)) {
+            fun busy() = client !== c || playback != null || playStatus != null
+            if (busy()) return@launch
+            val meta = fullMeta(entry.title.type, entry.title.id) ?: continue
+            if (busy()) return@launch
+            val video = videoOf(entry, meta)
+            if (meta.isSeriesLike && video == null) continue
+            preparedStreams(meta, video).join()
         }
     }
 
@@ -596,8 +731,10 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
         var status = PlayStatus(meta, video, message = "Finding streams…", comingUp = comingUp)
         playStatus = status
         val extras = extras(meta, video)
+        val list = preparedStreams(meta, video)
+        if (preferBingeGroup == null && playLastStream(meta, video, list, extras, comingUp)) return
         val found = try {
-            preparedStreams(meta, video).await()
+            list.await()
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
             playStatus = status.copy(failed = true, message = "Couldn't get streams", detail = e.message)
@@ -606,50 +743,69 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
         val ordered = order(found.streams, found.matcher, meta, video, preferBingeGroup)
         val candidates = ordered.take(8)
 
-        // Check one stream ahead of the one being waited on.
-        val checks = HashMap<Int, Deferred<StreamProbe.Result>>()
-        fun launchCheck(i: Int) {
-            if (i < candidates.size && checks[i] == null) checks[i] = viewModelScope.async { check(candidates[i]) }
+        // Two checks at a time; one that fails is replaced at once. Once a stream is ready, better
+        // ranked ones still being checked get STREAM_PATIENCE_MS more to answer.
+        val events = Channel<Pair<Int, StreamProbe.Result>?>(Channel.UNLIMITED) // null: that time is up
+        val checks = java.util.TreeMap<Int, Job>()
+        var next = 0
+        var ready: Pair<Int, String>? = null
+        var waited = false
+        var patience: Job? = null
+        fun fill() {
+            while (checks.size < 2 && next < candidates.size && ready == null) {
+                val i = next++
+                checks[i] = viewModelScope.launch {
+                    val r = try { check(candidates[i]) } catch (e: kotlinx.coroutines.CancellationException) {
+                        ensureActive(); StreamProbe.Result.Failed("Cancelled")
+                    }
+                    events.send(i to r)
+                }
+                if (checkedUrl(candidates[i]) != null) break // good already: no need for a spare
+            }
         }
         var unreachable = 0
         try {
-            launchCheck(0)
-            for ((i, stream) in candidates.withIndex()) {
-                if (checkedUrl(stream) == null) launchCheck(i + 1)
+            fill()
+            while (checks.isNotEmpty()) {
+                val first = checks.firstKey()
                 status = status.copy(
-                    message = if (candidates.size > 1) "Checking stream ${i + 1} of ${candidates.size}…" else "Checking stream…",
-                    detail = stream.oneLine,
+                    message = if (candidates.size > 1) "Checking stream ${first + 1} of ${candidates.size}…" else "Checking stream…",
+                    detail = candidates[first].oneLine, streams = ordered,
                 )
                 playStatus = status
-                var result = withTimeoutOrNull(SLOW_CHECK_MS) { checks[i]!!.await() }
-                val ahead = checks[i + 1]
-                if (result == null && ahead != null) {
-                    // This one is slow to answer (a debrid service can take most of a minute): if the next
-                    // pick is ready first, play that instead of waiting.
-                    val next = select<StreamProbe.Result?> {
-                        checks[i]!!.onAwait { result = it; null }
-                        ahead.onAwait { it }
-                    }
-                    if (next is StreamProbe.Result.Playable) {
-                        play(meta, video, candidates[i + 1], next.url, ordered, found.matcher, extras, comingUp)
-                        return
-                    }
-                }
-                when (val r = result ?: checks[i]!!.await()) {
-                    is StreamProbe.Result.Playable -> {
-                        play(meta, video, stream, r.url, ordered, found.matcher, extras, comingUp)
-                        return
-                    }
-                    is StreamProbe.Result.Failed -> status = status.copy(failures = status.failures + "${stream.oneLine}: ${r.reason}")
-                    is StreamProbe.Result.Unreachable -> {
-                        unreachable++
-                        status = status.copy(failures = status.failures + "${stream.oneLine}: ${r.reason}")
+                val event = events.receive()
+                if (event == null) waited = true
+                else {
+                    val (i, r) = event
+                    checks.remove(i)
+                    when (r) {
+                        is StreamProbe.Result.Playable -> if (i < (ready?.first ?: Int.MAX_VALUE)) ready = i to r.url
+                        is StreamProbe.Result.Failed -> status = status.copy(failures = status.failures + "${candidates[i].oneLine}: ${r.reason}")
+                        is StreamProbe.Result.Unreachable -> {
+                            unreachable++
+                            status = status.copy(failures = status.failures + "${candidates[i].oneLine}: ${r.reason}")
+                        }
                     }
                 }
+                ready?.let { (i, url) ->
+                    val best = checks.isEmpty() || i < checks.firstKey()
+                    // A file that may be the wrong episode never jumps the queue.
+                    val safe = !found.matcher.isMismatch(candidates[i]) && !candidates[i].looksLikeExtra
+                    if (best || (waited && safe)) {
+                        play(meta, video, candidates[i], url, StreamList(ordered, found.matcher), extras, comingUp)
+                        return
+                    }
+                    if (patience == null) patience = viewModelScope.launch { delay(STREAM_PATIENCE_MS); events.send(null) }
+                }
+                fill()
             }
         } finally {
+            patience?.cancel()
             checks.values.forEach { it.cancel() }
         }
+        // Nothing worked: trying again asks the addon again, rather than going through the same links.
+        val key = video?.id ?: meta.id
+        if (prepared[key]?.first === list) prepared.remove(key)
         status = when {
             found.streams.isEmpty() -> status.copy(message = "No streams found", detail = "Your addon didn't return anything for this.")
             candidates.isEmpty() -> status.copy(message = "No playable streams",
@@ -670,6 +826,7 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
     }
 
     /** The stream list and matcher for a video, shared between prefetching and Play; kept 15 minutes. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun preparedStreams(meta: Meta, video: Video?): Deferred<PreparedStreams> {
         val key = video?.id ?: meta.id
         val now = System.currentTimeMillis()
@@ -695,9 +852,13 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
         val key = stream.url ?: return StreamProbe.check(stream)
         checkedUrl(stream)?.let { return StreamProbe.Result.Playable(it) }
         // One already on its way (started when the title was highlighted) is waited for, not asked again.
-        return checking.getOrPut(key) {
-            viewModelScope.async { try { checkNow(stream, key) } finally { checking.remove(key) } }
-        }.await()
+        val check = checking[key] ?: viewModelScope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            checkNow(stream, key)
+        }.also { task ->
+            checking[key] = task
+            task.invokeOnCompletion { viewModelScope.launch { checking.remove(key, task) } }
+        }
+        return check.await()
     }
 
     private val checking = HashMap<String, Deferred<StreamProbe.Result>>()
@@ -784,7 +945,7 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
         return Extras(subtitles(meta, video?.id ?: meta.id), languageLookup(meta), android.os.SystemClock.elapsedRealtime())
     }
 
-    private suspend fun play(meta: Meta, video: Video?, stream: StreamItem, url: String, alternatives: List<StreamItem>, matcher: EpisodeMatcher,
+    private suspend fun play(meta: Meta, video: Video?, stream: StreamItem, url: String, list: StreamList,
                              extras: Extras, comingUp: Boolean = false) {
         val videoId = video?.id ?: meta.id
         playStatus = playStatus?.copy(message = "Starting playback…", detail = stream.oneLine)
@@ -794,11 +955,11 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
         val subs = withTimeoutOrNull((4000 - spent).coerceAtLeast(500)) { extras.subtitles.await() } ?: emptyList()
         // Their names, looked up here rather than one by one while the player is being set up.
         withContext(Dispatchers.Default) { subs.forEach { languageName(it.lang) } }
-        watch.rememberStream(stream, meta.id, videoId)
+        watch.rememberStream(stream, meta.id, videoId, trusted = rightFile(stream, list.matcher))
         playStatus = null
         playerProblem = null
         playerShowing = false
-        playback = PlaybackRequest(meta, video, stream, url, alternatives, watch.resumePosition(meta.id, videoId), subs, matcher,
+        playback = PlaybackRequest(meta, video, stream, url, list, watch.resumePosition(meta.id, videoId), subs,
             audioLanguages(meta), languageLookup = extras.language.takeIf { knownLanguage(meta) == null }, tried = setOf(url, stream.url ?: url), comingUp = comingUp, session = ++playSessions)
     }
 
@@ -846,7 +1007,12 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
      * The stream stopped well before the end. It isn't the end of the episode: get a fresh link
      * and carry on from the same spot, or failing that, another source.
      */
-    fun recoverFromCutoff(req: PlaybackRequest, at: Double) {
+    fun recoverFromCutoff(playing: PlaybackRequest, at: Double, speed: Float = playing.speed) {
+        if (playback !== playing) return
+        cutOff = Triple(playing, at, speed)
+        // A stream picked by hand goes first; if it doesn't work out, this runs again.
+        if (switching != null || replacement?.isActive == true) return
+        val req = playing.copy(speed = speed)
         val attempt = CutoffRecovery.after(req.recovery, at)
         if (attempt.action != CutoffRecovery.Action.RETRY_SAME_STREAM) noteStreamFailed(req.stream, "Stopped at ${formatTime((at * 1000).toLong())}")
         when (attempt.action) {
@@ -870,30 +1036,106 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private var replacement: Job? = null
+    /** The player that stopped short, where, and at what speed: it needs a replacement, whatever else happens. */
+    private var cutOff: Triple<PlaybackRequest, Double, Float>? = null
+    private fun recoverStopped() {
+        cutOff?.takeIf { it.first === playback }?.let { (req, at, speed) -> recoverFromCutoff(req, at, speed) }
+    }
+
+    /** Back while a picked stream is being checked: stay on the one playing. */
+    fun cancelSwitch() {
+        cancelReplacement()
+        recoverStopped()
+    }
+    var switching by mutableStateOf<StreamItem?>(null)
+        private set
+
+    fun cancelReplacement() {
+        replacement?.cancel()
+        replacement = null
+        switching = null
+        playerNotice = null
+    }
+
+    fun reopenAudio(req: PlaybackRequest, at: Long, speed: Float) {
+        if (playback !== req) return
+        cancelReplacement()
+        replace(req.copy(startAt = at.coerceAtLeast(0) / 1000.0, stereoRetry = false,
+            paused = false, speed = speed, notice = "Restarting audio"))
+    }
+
+    fun retryAudio(req: PlaybackRequest, at: Long, paused: Boolean, speed: Float): Boolean {
+        if (req.stereoRetry || playback !== req || switching != null) return false
+        cancelReplacement()
+        replace(req.copy(startAt = at.coerceAtLeast(0) / 1000.0, stereoRetry = true,
+            paused = paused, speed = speed, notice = "Retrying with stereo audio"))
+        return true
+    }
+
+    private fun replace(req: PlaybackRequest) {
+        playerShowing = false
+        playerNotice = null
+        playerProblem = null
+        switching = null
+        cutOff = null
+        playback = req.copy(session = ++playSessions, replacing = true)
+    }
+
+    /** Keep the working player alive until the new link passes its check. Read the
+     * clock (and play or pause) at handoff, so time spent waiting for the server is not played twice. */
+    fun switchStream(req: PlaybackRequest, target: StreamItem, handoff: () -> Handoff) {
+        if (playback !== req || switching == target || !target.isPlayable) return
+        cancelReplacement()
+        switching = target
+        playerNotice = "Checking stream…"
+        replacement = viewModelScope.launch {
+            val result = check(target)
+            if (playback !== req) return@launch
+            switching = null
+            if (result !is StreamProbe.Result.Playable) {
+                playerNotice = null
+                replacement = null
+                if (playerProblem != null) playerProblem = streamFailure(target) ?: "Stream unavailable"
+                else recoverStopped()
+                return@launch
+            }
+            val from = handoff()
+            val at = from.positionMs.coerceAtLeast(0L) / 1000.0
+            watch.rememberStream(target, req.meta.id, req.video?.id ?: req.meta.id, trusted = rightFile(target, req.matcher))
+            replace(req.copy(stream = target, url = result.url, startAt = at, recovery = null,
+                tried = setOfNotNull(target.url, result.url), notice = null, comingUp = false,
+                paused = from.paused, speed = from.speed, stereoRetry = false))
+        }
+    }
+
     /** Switches to `s` at `at`. If the connection is down, no source would work, so it waits for it instead. */
     private fun resumeWith(req: PlaybackRequest, s: StreamItem, at: Double, attempt: CutoffRecovery, notice: String, otherwise: () -> Unit) {
-        viewModelScope.launch {
+        replacement = viewModelScope.launch {
             s.url?.let { probed.remove(it) } // the old link may be what died
             playerNotice = notice
-            when (val r = check(s)) {
+            val r = check(s)
+            if (playback?.session != req.session) return@launch
+            when (r) {
                 is StreamProbe.Result.Playable -> {
                     playerNotice = null
-                    playback = req.copy(stream = s, url = r.url, startAt = at, recovery = attempt, tried = req.tried + r.url, notice = notice, comingUp = false)
+                    replace(req.copy(stream = s, url = r.url, startAt = at, recovery = attempt, tried = req.tried + r.url, notice = notice, comingUp = false, paused = false))
                 }
                 is StreamProbe.Result.Failed -> { playerNotice = null; otherwise() }
                 is StreamProbe.Result.Unreachable -> {
                     playerNotice = "Waiting for the connection…"
                     val deadline = System.currentTimeMillis() + CutoffRecovery.CONNECTION_PATIENCE_MS
                     var pause = 2000L
-                    while (System.currentTimeMillis() < deadline && playback?.meta?.id == req.meta.id) {
+                    while (System.currentTimeMillis() < deadline && playback?.session == req.session) {
                         delay(pause)
                         pause = minOf((pause * 1.5).toLong(), 15_000L)
                         val again = StreamProbe.check(s)
+                        if (playback?.session != req.session) return@launch
                         if (again is StreamProbe.Result.Unreachable) continue
                         playerNotice = null
                         if (again is StreamProbe.Result.Playable) {
                             // It was the connection, so the stream starts with a clean slate.
-                            playback = req.copy(stream = s, url = again.url, startAt = at, recovery = null, notice = "Reconnected", comingUp = false)
+                            replace(req.copy(stream = s, url = again.url, startAt = at, recovery = null, notice = "Reconnected", comingUp = false, paused = false))
                         } else otherwise()
                         return@launch
                     }
@@ -905,6 +1147,8 @@ class AppState(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun endPlayback() {
+        cancelReplacement()
+        cutOff = null
         playback?.let { updateNextUp(it.meta) }
         playback = null
         playerProblem = null

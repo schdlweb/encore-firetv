@@ -9,8 +9,8 @@ import app.encore.tv.addon.SavedTitle
 import app.encore.tv.addon.StreamItem
 import app.encore.tv.addon.Video
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
@@ -40,7 +40,12 @@ data class WatchEntry(
 }
 
 @Serializable
-data class StreamChoice(val videoId: String, val url: String? = null, val filename: String? = null, val bingeGroup: String? = null) {
+data class StreamChoice(val videoId: String, val url: String? = null, val filename: String? = null, val bingeGroup: String? = null,
+                        /** Known to be the right episode's file, so it may play before the addon has listed it. */
+                        val trusted: Boolean = false) {
+    /** The stream itself, as far as it's known. */
+    val stream: StreamItem? get() = url?.let { StreamItem(null, null, null, it, null, null, null, bingeGroup, filename, null, emptyMap()) }
+
     fun matches(s: StreamItem) = (url != null && s.url == url) || (filename != null && s.filename == filename)
 }
 
@@ -66,13 +71,19 @@ private data class Disk(
 class WatchStore(context: Context, private val scope: CoroutineScope, profileId: String) {
     private val file = File(context.filesDir, "library-$profileId.json")
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = false }
+    companion object {
+        // Open and write in FIFO order, even across a rapid sign-out and re-entry.
+        internal val storage = java.util.concurrent.Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        private val writer = CoroutineScope(kotlinx.coroutines.SupervisorJob() + storage)
+    }
+    private val atomic = android.util.AtomicFile(file)
     private var disk by mutableStateOf(load())
     private var flushJob: Job? = null
 
     /** An unreadable library is set aside (not overwritten by the next save) and Encore starts empty. */
     private fun load(): Disk {
-        if (!file.exists()) return Disk()
-        return runCatching { json.decodeFromString<Disk>(file.readText()) }.getOrElse {
+        if (!file.exists() && !File(file.path + ".bak").exists()) return Disk()
+        return runCatching { json.decodeFromString<Disk>(atomic.openRead().bufferedReader().use { it.readText() }) }.getOrElse {
             runCatching { file.copyTo(File(file.parentFile, file.nameWithoutExtension + ".unreadable-${System.currentTimeMillis()}.json")) }
             Disk()
         }
@@ -81,17 +92,31 @@ class WatchStore(context: Context, private val scope: CoroutineScope, profileId:
     private fun update(change: (Disk) -> Disk) {
         disk = change(disk)
         flushJob?.cancel()
-        flushJob = scope.launch(Dispatchers.IO) {
+        flushJob = scope.launch {
             delay(1500)
             flushNow()
         }
     }
 
     fun flushNow() {
-        val text = json.encodeToString(Disk.serializer(), disk)
-        val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeText(text)
-        tmp.renameTo(file)
+        flushJob?.cancel()
+        flushJob = null
+        val snapshot = disk
+        writer.launch {
+            try {
+                val bytes = json.encodeToString(Disk.serializer(), snapshot).toByteArray()
+                val output = atomic.startWrite()
+                try {
+                    output.write(bytes)
+                    atomic.finishWrite(output)
+                } catch (error: Exception) {
+                    atomic.failWrite(output)
+                    throw error
+                }
+            } catch (error: Exception) {
+                android.util.Log.e("WatchStore", "Could not save library", error)
+            }
+        }
     }
 
     val continueWatching: List<WatchEntry>
@@ -155,8 +180,8 @@ class WatchStore(context: Context, private val scope: CoroutineScope, profileId:
 
     fun streamChoice(metaId: String) = disk.streams[metaId]
 
-    fun rememberStream(s: StreamItem, metaId: String, videoId: String) {
-        update { it.copy(streams = it.streams + (metaId to StreamChoice(videoId, s.url, s.filename, s.bingeGroup))) }
+    fun rememberStream(s: StreamItem, metaId: String, videoId: String, trusted: Boolean = false) {
+        update { it.copy(streams = it.streams + (metaId to StreamChoice(videoId, s.url, s.filename, s.bingeGroup, trusted))) }
     }
 
     fun setWatched(meta: Meta, videos: List<Video>, watched: Boolean) {

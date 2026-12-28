@@ -24,12 +24,18 @@ import kotlin.math.floor
  */
 class ParallelAssPool(private val workers: Int = 4, private val cacheMb: Int = 16) {
 
+    /** One piece of a subtitle frame: premultiplied ARGB, with its top left corner at [x],[y]. */
+    class Part(val bitmap: android.graphics.Bitmap, val x: Int, val y: Int)
+
     /**
-     * One subtitle frame, already merged into a single premultiplied ARGB image of the render size
-     * ([bitmap] null = nothing on screen). The GL thread uploads it with one call instead of one
+     * One subtitle frame, already merged into a few images ([parts]; none = nothing on screen) that cover
+     * only where there's something to see. The GL thread uploads each with one call instead of one
      * texture per glyph/blur/sprite (karaoke frames had ~300 of those, 50–90 ms of uploads).
+     * [print] tells whether two workers drew the same picture (0 = not known).
      */
-    class Composite(val bitmap: android.graphics.Bitmap?)
+    class Composite(val parts: List<Part>, val print: Long) {
+        fun looksLike(o: Composite?) = this === o || (o != null && print != 0L && print == o.print)
+    }
 
     private class Worker(index: Int) {
         // Normal priority: the GL overlay, the UI and the player's own threads come first.
@@ -44,7 +50,10 @@ class ParallelAssPool(private val workers: Int = 4, private val cacheMb: Int = 1
         val canvas = android.graphics.Canvas()
         /** This worker's last result: libass returns no images when a frame is unchanged from it. */
         @Volatile var last: Composite? = null
-        val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+        /** Everything is drawn pixel for pixel, so there's nothing to smooth. */
+        val paint = android.graphics.Paint()
+        val crc = java.util.zip.CRC32()
+        var pixels: java.nio.ByteBuffer = java.nio.ByteBuffer.allocateDirect(1 shl 16)
     }
 
     /** Started when a file turns out to have styled subtitles (most plays don't need them). */
@@ -59,22 +68,25 @@ class ParallelAssPool(private val workers: Int = 4, private val cacheMb: Int = 1
     // Merged frames are recycled: allocating a 2–4 MB bitmap per frame churned the GC.
     private val lock = Any()
     private val spare = ArrayDeque<android.graphics.Bitmap>()
+    private var spareBytes = 0
     @Volatile private var displayed: Composite? = null
+    /** Handed to the GL thread, which may still be reading it. */
+    @Volatile private var handed: Composite? = null
 
     private fun obtain(w: Int, h: Int): android.graphics.Bitmap = synchronized(lock) {
-        while (spare.isNotEmpty()) {
-            val b = spare.removeFirst()
-            if (b.width == w && b.height == h && !b.isRecycled) return b
-            b.recycle()
-        }
-        null
-    } ?: android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+        val i = spare.indexOfFirst { it.width == w && it.height == h }
+        if (i >= 0) spare.removeAt(i).also { spareBytes -= it.byteCount } else null
+    }?.also { it.eraseColor(0) } ?: android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
 
     private fun recycle(c: Composite?) {
-        val b = c?.bitmap ?: return
+        if (c == null || c.parts.isEmpty()) return
         synchronized(lock) {
-            if (c === displayed || frames.values.any { it === c } || pool.any { it.last === c }) return
-            if (spare.size < budget.ahead / 2) spare.addLast(b) else b.recycle()
+            if (c === displayed || c === handed || frames.values.any { it === c } || pool.any { it.last === c }) return
+            for (p in c.parts) {
+                if (p.bitmap.isRecycled || spare.any { it === p.bitmap }) continue
+                spare.addLast(p.bitmap); spareBytes += p.bitmap.byteCount
+            }
+            while (spareBytes > SPARE_BYTES) spare.removeFirst().let { spareBytes -= it.byteCount; it.recycle() }
         }
     }
 
@@ -94,24 +106,43 @@ class ParallelAssPool(private val workers: Int = 4, private val cacheMb: Int = 1
         removed.forEach { recycle(it) }
     }
 
-    /** Merges libass's alpha images into one bitmap on this worker (Skia tints ALPHA_8 with the paint colour). */
+    /** Merges libass's alpha images into a few bitmaps on this worker (Skia tints ALPHA_8 with the paint colour). */
     private fun Worker.compose(frame: AssFrame?): Composite {
-        val images = frame?.images
+        val images = frame?.images?.filter { it.bitmap != null }
         if (images.isNullOrEmpty() || frameW <= 0) return EMPTY
-        val out = obtain(frameW, frameH)
-        out.eraseColor(0)
-        canvas.setBitmap(out)
-        for (img in images) {
-            val bmp = img.bitmap ?: continue
-            val c = img.color
-            paint.color = android.graphics.Color.argb(255 - (c and 0xFF), c ushr 24 and 0xFF, c ushr 16 and 0xFF, c ushr 8 and 0xFF)
-            canvas.drawBitmap(bmp, img.x.toFloat(), img.y.toFloat(), paint)
-            bmp.recycle() // free the native pixels now rather than at the next GC
+        val print = printOf(images)
+        val boxes = images.map { Box(it.x, it.y, it.x + it.bitmap!!.width, it.y + it.bitmap!!.height) }
+        val parts = bandsOf(boxes, frameW, frameH).map { band ->
+            val out = obtain(band.width, band.height)
+            canvas.setBitmap(out)
+            for ((i, img) in images.withIndex()) {
+                val b = boxes[i]
+                if (b.bottom <= band.top || b.top >= band.bottom) continue
+                val c = img.color
+                paint.color = android.graphics.Color.argb(255 - (c and 0xFF), c ushr 24 and 0xFF, c ushr 16 and 0xFF, c ushr 8 and 0xFF)
+                canvas.drawBitmap(img.bitmap!!, (img.x - band.left).toFloat(), (img.y - band.top).toFloat(), paint)
+            }
+            canvas.setBitmap(null)
+            Part(out, band.left, band.top)
         }
-        canvas.setBitmap(null)
-        return Composite(out)
+        images.forEach { it.bitmap?.recycle() } // free the native pixels now rather than at the next GC
+        return Composite(parts, print)
     }
-    private val scheduled = ConcurrentHashMap.newKeySet<Long>()
+
+    /** For a few still lines; a song's hundreds of images are different every time anyway. */
+    private fun Worker.printOf(images: List<io.github.peerless2012.ass.AssTex>): Long {
+        if (images.size > 24) return 0
+        crc.reset()
+        var shape = 17L
+        for (img in images) {
+            val b = img.bitmap!!
+            shape = ((((shape * 31 + img.x) * 31 + img.y) * 31 + b.width) * 31 + b.height) * 31 + img.color
+            if (pixels.capacity() < b.byteCount) pixels = java.nio.ByteBuffer.allocateDirect(b.byteCount * 3 / 2)
+            pixels.clear(); b.copyPixelsToBuffer(pixels); pixels.flip(); crc.update(pixels)
+        }
+        return (shape * 31 + crc.value).let { if (it == 0L) 1L else it }
+    }
+    private val scheduled = ConcurrentHashMap<Long, Any>()
     private val generation = AtomicInteger()
     private var next = 0
 
@@ -124,6 +155,10 @@ class ParallelAssPool(private val workers: Int = 4, private val cacheMb: Int = 1
     @Volatile private var surfaceW = 0
     @Volatile private var surfaceH = 0
     private val budget = RenderBudget(workers)
+    /** How much memory a frame takes, lately. */
+    @Volatile private var frameBytes = 0
+    /** Frames drawn ahead: up to ~0.5 s, so light passages build a lead that heavy ones use up; fewer when they're big. */
+    private val ahead get() = (AHEAD_BYTES / maxOf(frameBytes, 1)).coerceIn(4, 12)
     @Volatile private var stepMs = 1000.0 / 24
     @Volatile private var lastSlot = Long.MIN_VALUE
 
@@ -133,6 +168,9 @@ class ParallelAssPool(private val workers: Int = 4, private val cacheMb: Int = 1
     private val statStale = AtomicInteger()
     private val statRendered = AtomicInteger()
     @Volatile private var statRenderNs = 0L
+    @Volatile private var statMergeNs = 0L
+    /** Video frames the player had to skip. */
+    @Volatile var statDropped = 0
     @Volatile private var statImages = 0L
     @Volatile private var statPixels = 0L
     @Volatile var statDraws = 0
@@ -146,15 +184,13 @@ class ParallelAssPool(private val workers: Int = 4, private val cacheMb: Int = 1
         val secs = (now - statSince) / 1000.0
         val rendered = statRendered.getAndSet(0)
         val draws = statDraws
-        Log.i("EncoreSubs", "req %d/s hit %d stale %d | rendered %.0f/s avg %.0f ms, %.0f imgs %.2f Mpx/frame | GL draws %.0f/s avg %.1f ms (upload %.1f) | %dx%d step %.1f".format(
+        Log.i("EncoreSubs", "req %d/s hit %d stale %d | rendered %.0f/s avg %.0f ms (merge %.0f), %.0f imgs %.2f Mpx/frame | GL draws %.0f/s avg %.1f ms (upload %.1f) | %dx%d every %d, ahead %d, video dropped %d".format(
             (statRequests.getAndSet(0) / secs).toInt(), statHits.getAndSet(0), statStale.getAndSet(0),
-            rendered / secs, if (rendered > 0) statRenderNs / 1e6 / rendered else 0.0,
+            rendered / secs, if (rendered > 0) statRenderNs / 1e6 / rendered else 0.0, if (rendered > 0) statMergeNs / 1e6 / rendered else 0.0,
             if (rendered > 0) statImages.toDouble() / rendered else 0.0, if (rendered > 0) statPixels / 1e6 / rendered else 0.0,
             draws / secs, if (draws > 0) statDrawNs / 1e6 / draws else 0.0, if (draws > 0) statUploadNs / 1e6 / draws else 0.0,
-            frameW, frameH, stepMs))
-        val w0 = pool.firstOrNull() ?: return
-        Log.i("EncoreSubs", "selected=$selected tracks=${w0.tracks.keys} events=${selected?.let { w0.tracks[it]?.getEvents()?.size }} render=${w0.render != null} storage=${storageW}x$storageH")
-        statRenderNs = 0; statImages = 0; statPixels = 0; statDraws = 0; statDrawNs = 0; statUploadNs = 0
+            frameW, frameH, budget.stride, ahead, statDropped))
+        statRenderNs = 0; statMergeNs = 0; statDropped = 0; statImages = 0; statPixels = 0; statDraws = 0; statDrawNs = 0; statUploadNs = 0
         statSince = now
     }
 
@@ -224,7 +260,7 @@ class ParallelAssPool(private val workers: Int = 4, private val cacheMb: Int = 1
 
     private fun fit(w: Int, h: Int): Pair<Int, Int> {
         val px = w.toLong() * h
-        val maxPixels = budget.maxPixels
+        val maxPixels = 1920 * 1080
         if (px <= maxPixels) return w to h
         val s = Math.sqrt(maxPixels.toDouble() / px)
         return (w * s).toInt() to (h * s).toInt()
@@ -256,57 +292,71 @@ class ParallelAssPool(private val workers: Int = 4, private val cacheMb: Int = 1
         lastSlot = slot
         statRequests.incrementAndGet()
         maybeLogStats()
-        // Up to ~0.5 s ahead: light passages build a lead that heavy ones (2–3× slower) use up.
-        val ahead = budget.ahead
-        for (k in slot..slot + ahead) schedule(k)
-        evict { it < slot - 2 }
-        scheduled.removeAll { it < slot - 2 }
-        frames[slot]?.let { statHits.incrementAndGet(); return it }
-        statStale.incrementAndGet()
-        // Not drawn yet: the newest earlier frame, so the overlay never blanks while it catches up.
-        return frames.keys.filter { it < slot }.maxOrNull()?.let { frames[it] }
+        val stride = budget.stride
+        for (k in slot - slot.mod(stride)..slot + ahead * stride step stride.toLong()) schedule(k)
+        evict { it < slot - 3 }
+        scheduled.keys.removeAll { it < slot - 3 }
+        val found = synchronized(lock) {
+            val due = frames[slot - slot.mod(stride)]
+            (if (due != null) statHits else statStale).incrementAndGet()
+            // Not drawn yet: the newest earlier frame, so the overlay never blanks while it catches up.
+            (due ?: frames.keys.asSequence().filter { it < slot }.maxOrNull()?.let { frames[it] }).also { handed = it }
+        }
+        return found
     }
 
     private fun schedule(slot: Long) {
         val pool = pool
-        if (pool.isEmpty() || !scheduled.add(slot)) return
+        if (pool.isEmpty() || scheduled.containsKey(slot)) return
+        // A late cue can invalidate a slot while its previous render is still running.
+        val ticket = Any()
+        if (scheduled.putIfAbsent(slot, ticket) != null) return
         val gen = generation.get()
         val w = pool[next]
         next = (next + 1) % workers
         w.handler.post {
-            if (gen != generation.get() || slot < lastSlot - 1) { scheduled.remove(slot); return@post }
-            val r = w.render ?: run { scheduled.remove(slot); return@post }
+            if (scheduled[slot] !== ticket || gen != generation.get() || slot < lastSlot - budget.stride) { scheduled.remove(slot, ticket); return@post }
+            val r = w.render ?: run { scheduled.remove(slot, ticket); return@post }
             val t0 = System.nanoTime()
             val frame = runCatching { r.renderFrame((slot * stepMs).toLong(), AssTexType.BITMAP_ALPHA) }.getOrNull()
             val imgCount = frame?.images?.size ?: 0
             val px = frame?.images?.sumOf { it.w.toLong() * it.h } ?: 0L
             // "Unchanged since this worker's previous frame": same picture as its last result.
             val unchanged = frame != null && frame.changed == 0 && w.last != null
+            val t1 = System.nanoTime()
             val composite = if (unchanged) w.last!! else runCatching { w.compose(frame) }.getOrDefault(EMPTY)
             val previous = w.last
             w.last = composite
             if (previous !== composite) recycle(previous)
-            val ns = System.nanoTime() - t0
-            noteRendered(ns / 1e6, changed = !unchanged && imgCount > 0)
+            val t2 = System.nanoTime()
+            val ns = t2 - t0
+            statMergeNs += t2 - t1
+            if (composite.parts.isNotEmpty()) frameBytes = composite.parts.sumOf { it.bitmap.byteCount }
+            noteRendered(ns / 1e6, late = lastSlot != Long.MIN_VALUE && slot <= lastSlot)
             statRendered.incrementAndGet(); statRenderNs += ns
             statImages += imgCount; statPixels += px
-            if (gen == generation.get()) frames.put(slot, composite)?.let { recycle(it) } else recycle(composite)
+            val retired = synchronized(lock) {
+                if (gen == generation.get() && scheduled[slot] === ticket) frames.put(slot, composite)
+                else composite
+            }
+            recycle(retired)
         }
     }
 
-    @Synchronized private fun noteRendered(ms: Double, changed: Boolean) {
-        if (!budget.note(ms, changed, stepMs, System.currentTimeMillis())) return
-        Log.i("ParallelAssPool", "Render size now ≤ ${budget.maxPixels} px")
-        resize()
+    @Synchronized private fun noteRendered(ms: Double, late: Boolean) {
+        if (budget.note(ms, late, stepMs)) Log.i("ParallelAssPool", "Now a picture every ${budget.stride} video frames")
     }
 
     private fun invalidateFrom(startMs: Long) {
         val from = slotOf(startMs)
-        evict { it >= from }
-        scheduled.removeAll { it >= from }
+        synchronized(lock) {
+            scheduled.keys.removeAll { it >= from }
+            evict { it >= from }
+        }
     }
 
     fun clear() {
+        budget.reset()
         generation.incrementAndGet()
         evict { true }
         scheduled.clear()
@@ -329,7 +379,7 @@ class ParallelAssPool(private val workers: Int = 4, private val cacheMb: Int = 1
 
     fun release() {
         clear()
-        synchronized(lock) { spare.forEach { it.recycle() }; spare.clear() }
+        synchronized(lock) { spare.forEach { it.recycle() }; spare.clear(); spareBytes = 0 }
         val stopping = synchronized(this) { released = true; pool.also { pool = emptyList() } }
         stopping.forEach { w ->
             w.handler.post {
@@ -343,6 +393,8 @@ class ParallelAssPool(private val workers: Int = 4, private val cacheMb: Int = 1
 
     companion object {
         /** "Nothing on screen at this time" (distinct from "not drawn yet"). */
-        val EMPTY = Composite(null)
+        val EMPTY = Composite(emptyList(), 0)
+        private const val AHEAD_BYTES = 28 * 1024 * 1024
+        private const val SPARE_BYTES = 8 * 1024 * 1024
     }
 }

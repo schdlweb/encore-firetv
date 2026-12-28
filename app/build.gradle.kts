@@ -5,6 +5,9 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+// Set before Android resolves paths to its default ProGuard rules.
+layout.buildDirectory = file("build.nosync")
+
 android {
     namespace = "app.encore.tv"
     compileSdk = 36
@@ -13,8 +16,8 @@ android {
         applicationId = "app.encore.tv"
         minSdk = 26 // Fire OS 7+; the 4K Plus runs Fire OS 8 (API 30)
         targetSdk = 34
-        versionCode = 17
-        versionName = "0.3.14"
+        versionCode = 22
+        versionName = "0.3.19"
         ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") } // Fire TV hardware; drops x86 native libs
     }
 
@@ -33,8 +36,11 @@ android {
         release {
             // -PtestCopy: a copy that installs beside the real app, with its own data, to try things on a TV.
             if (project.hasProperty("testCopy")) applicationIdSuffix = ".test"
-            isMinifyEnabled = true
-            isShrinkResources = true
+            // A temporary hardware check can coexist with an existing .test installation.
+            val deviceCheck = providers.gradleProperty("deviceCheck").isPresent
+            if (deviceCheck) applicationIdSuffix = ".review.test"
+            isMinifyEnabled = !deviceCheck
+            isShrinkResources = !deviceCheck
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.findByName("local") ?: signingConfigs.getByName("debug")
         }
@@ -100,6 +106,3 @@ dependencies {
     debugImplementation(composeBom)
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
-
-// iCloud Drive skips folders ending in .nosync.
-layout.buildDirectory = file("build.nosync")

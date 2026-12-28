@@ -1,48 +1,64 @@
 package io.github.peerless2012.ass.media
 
+import kotlin.math.ceil
+
 /**
- * (Encore) How large to draw subtitles. Dialogue stands still, so it's drawn at the screen's full 1080p.
- * Karaoke and moving signs are a new picture every frame: they get 720p, or 540p if even that can't keep up.
+ * (Encore) How often to draw subtitles when a passage is too heavy for the TV. The size never changes:
+ * text is always drawn at the screen's full 1080p. Songs with a lot of effects get a new picture every
+ * second or third video frame instead, only while they last.
  */
 internal class RenderBudget(private val workers: Int) {
     private val ms = DoubleArray(WINDOW)
-    private val moved = BooleanArray(WINDOW)
     private var n = 0
-    private var calmSince: Long? = null
-    private var animated = false
-    private var slow = false
+    private var late = 0
 
-    val maxPixels get() = if (slow) 960 * 540 else if (animated) 1280 * 720 else 1920 * 1080
-    /** Frames drawn ahead: heavy passages need the lead, and full-size frames take 8 MB each. */
-    val ahead get() = if (maxPixels > 1280 * 720) 4 else 12
+    /** A picture for every [stride]th video frame. */
+    @Volatile var stride = 1; private set
 
-    /** One frame drawn in [took] ms; [changed] = not the same picture as before. True when the size should change. */
-    fun note(took: Double, changed: Boolean, stepMs: Double, now: Long): Boolean {
-        ms[n % WINDOW] = took; moved[n % WINDOW] = changed; n++
+    /** One picture drawn in [took] ms; [wasLate] = the video had already got there. True when [stride] changed. */
+    @Synchronized fun note(took: Double, wasLate: Boolean, stepMs: Double): Boolean {
+        ms[n++] = took
+        if (wasLate) late++
         if (n < WINDOW) return false
-        val before = maxPixels
-        val moving = moved.count { it }
-        val behind = ms.average() / workers > stepMs * 0.9
-        if (!animated) {
-            if (moving > MOVING || behind) { animated = true; calmSince = null }
-        } else {
-            if (behind) slow = true
-            calmSince = if (moving > CALM) null else calmSince ?: now
-            // Not back up right away: a song has pauses between its lines.
-            if (!slow && calmSince?.let { now - it > CALM_MS } == true) animated = false
-        }
-        if (maxPixels == before) return false
-        n = 0
-        return true
+        // Video frames that go by while one picture is drawn, shared between the workers.
+        val load = ms.average() / workers / stepMs
+        val before = stride
+        if (stride < MAX && late > WINDOW / 3 && load > stride * 0.9) stride = ceil(load).toInt().coerceIn(stride + 1, MAX)
+        else while (stride > 1 && load < (stride - 1) * 0.75) stride--
+        n = 0; late = 0
+        return stride != before
     }
 
-    fun reset() { n = 0; calmSince = null; animated = false; slow = false }
+    @Synchronized fun reset() { n = 0; late = 0; stride = 1 }
 
-    private companion object {
-        const val WINDOW = 24
-        // A new line of dialogue counts once per worker, so up to 8 in a second of quick talk.
-        const val MOVING = 14
-        const val CALM = 8
-        const val CALM_MS = 8_000L
+    private companion object { const val WINDOW = 12; const val MAX = 3 }
+}
+
+/** (Encore) A box on the picture, edges in pixels ([right] and [bottom] just outside it). */
+internal data class Box(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+    val width get() = right - left
+    val height get() = bottom - top
+}
+
+/**
+ * (Encore) The parts of a [w]x[h] picture that have something on them: bands one above the other (a song
+ * at the top, dialogue at the bottom), each a little larger than what's in it. Everything else is left out.
+ */
+internal fun bandsOf(images: List<Box>, w: Int, h: Int): List<Box> {
+    val out = ArrayList<Box>()
+    for (b in images.sortedBy { it.top }) {
+        if (b.width <= 0 || b.height <= 0) continue
+        val last = out.lastOrNull()
+        if (last != null && b.top <= last.bottom + GAP) out[out.lastIndex] =
+            Box(minOf(last.left, b.left), last.top, maxOf(last.right, b.right), maxOf(last.bottom, b.bottom))
+        else out += b
+    }
+    // Sizes in steps, so a line that grows a little can reuse the last picture's memory.
+    return out.mapNotNull { b ->
+        val l = (b.left - 2).coerceIn(0, w); val t = (b.top - 2).coerceIn(0, h)
+        val r = minOf(w, l + (b.right + 2 - l + STEP - 1) / STEP * STEP); val e = minOf(h, t + (b.bottom + 2 - t + STEP - 1) / STEP * STEP)
+        Box(l, t, r, e).takeIf { it.width > 0 && it.height > 0 }
     }
 }
+private const val GAP = 48
+private const val STEP = 64

@@ -1,5 +1,6 @@
 package app.encore.tv.addon
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -35,13 +36,17 @@ object AnimeInfo {
         }
     }
 
-    private val arm = Cache<String, JsonArray> { Http.getJson("https://arm.haglund.dev/api/v2/imdb?id=$it") as? JsonArray }
+    /** (Replaced in tests.) */
+    internal var armUrl = "https://arm.haglund.dev/api/v2/imdb"
+    internal var aniListUrl = "https://graphql.anilist.co"
+
+    private val arm = Cache<String, JsonArray> { Http.getJson("$armUrl?id=$it") as? JsonArray }
 
     /** ARM's entries for an IMDb id; null when it couldn't be reached. */
     suspend fun armEntries(imdb: String): JsonArray? = arm.get(imdb)
 
-    /** Each TV season's MyAnimeList id. Anime databases keep every season as its own entry. */
-    suspend fun seasons(imdb: String): Map<Int, Int> = armEntries(imdb)?.let(::seasonsOf) ?: emptyMap()
+    /** Each TV season's MyAnimeList id. Anime databases keep every season as its own entry. null: ARM couldn't be asked. */
+    suspend fun seasons(imdb: String): Map<Int, Int>? = armEntries(imdb)?.let(::seasonsOf)
 
     fun seasonsOf(entries: JsonArray): Map<Int, Int> {
         val out = LinkedHashMap<Int, Int>()
@@ -57,7 +62,7 @@ object AnimeInfo {
     /**
      * IMDb-keyed listings of anime often stop at the first season while anime databases already have
      * the next. Seasons with no episodes here are filled from the addon's anime entry for them, with
-     * IMDb-style ids so streams resolve the same way. `complete` is false when one didn't answer in time.
+     * IMDb-style ids so streams resolve the same way. `complete` is false when one failed or didn't answer in time.
      */
     suspend fun addingMissingSeasons(meta: Meta, client: AddonClient): Pair<Meta, Boolean> {
         val imdb = meta.imdbId ?: return meta to true
@@ -70,8 +75,12 @@ object AnimeInfo {
         val entries = coroutineScope {
             missing.map { (season, mal) ->
                 async {
-                    // null: no answer in time; otherwise it answered, maybe with nothing.
-                    season to withTimeoutOrNull(6000) { listOfNotNull(runCatching { client.meta("anime", "mal:$mal") }.getOrNull()) }
+                    // null: it failed or didn't answer in time; otherwise it answered, maybe with nothing.
+                    season to withTimeoutOrNull(6000) {
+                        try { listOfNotNull(client.meta("anime", "mal:$mal")) }
+                        catch (e: CancellationException) { throw e }
+                        catch (e: Exception) { if (e is AddonException.Http && e.code == 404) emptyList() else null }
+                    }
                 }
             }.awaitAll()
         }
@@ -94,26 +103,33 @@ object AnimeInfo {
 
     private val schedules = Cache<Int, Map<Int, Instant>> { mal ->
         val q = "{ Media(idMal: $mal, type: ANIME) { airingSchedule(perPage: 100) { nodes { episode airingAt } } } }"
-        val r = Http.postJson("https://graphql.anilist.co", buildJsonObject { put("query", q) }.toString()) as? JsonObject
-        (r?.obj("data")?.obj("Media")?.obj("airingSchedule")?.get("nodes") as? JsonArray)?.mapNotNull { n ->
+        // A title AniList doesn't have is a "not found" with an empty Media: an answer. null: it couldn't be asked.
+        val r = Http.postJson(aniListUrl, buildJsonObject { put("query", q) }.toString(), orNotFound = true) as? JsonObject
+        val data = r?.obj("data") ?: return@Cache null
+        (data.obj("Media")?.obj("airingSchedule")?.get("nodes") as? JsonArray).orEmpty().mapNotNull { n ->
             val o = n as? JsonObject ?: return@mapNotNull null
             (o.int("episode") ?: return@mapNotNull null) to Instant.ofEpochSecond(o.long("airingAt") ?: return@mapNotNull null)
-        }?.toMap()
+        }.toMap()
     }
 
     /**
      * Episode listings often give the Japanese local time labelled as UTC, nine hours late. Seasons
      * with an episode in the last two weeks or still to come get AniList's broadcast times instead.
+     * False with it when ARM or AniList couldn't be asked.
      */
-    suspend fun withAirTimes(meta: Meta, now: Instant = Instant.now()): Meta {
-        val imdb = meta.imdbId ?: return meta
-        if (!meta.isSeriesLike || !meta.id.startsWith("tt")) return meta
+    suspend fun withAirTimes(meta: Meta, now: Instant = Instant.now()): Pair<Meta, Boolean> {
+        val imdb = meta.imdbId ?: return meta to true
+        if (!meta.isSeriesLike || !meta.id.startsWith("tt")) return meta to true
         val since = now.minus(Duration.ofDays(14))
         val current = meta.videos.filter { (it.season ?: 0) > 0 && it.released?.isAfter(since) == true }.mapNotNull { it.season }.toSet()
-        if (current.isEmpty()) return meta
+        if (current.isEmpty()) return meta to true
         var videos = meta.videos
-        for ((season, mal) in seasons(imdb)) if (season in current) videos = corrected(videos, season, schedules.get(mal) ?: continue)
-        return meta.copy(videos = videos)
+        var complete = true
+        for ((season, mal) in seasons(imdb) ?: return meta to false) if (season in current) {
+            val schedule = schedules.get(mal)
+            if (schedule == null) complete = false else videos = corrected(videos, season, schedule)
+        }
+        return meta.copy(videos = videos) to complete
     }
 
     /** Only corrections under two days: a bigger gap means the numbering doesn't line up, not a wrong time zone. */

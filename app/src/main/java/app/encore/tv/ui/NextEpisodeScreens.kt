@@ -99,7 +99,7 @@ fun StartingScreen(meta: Meta, video: Video?, eyebrow: String, line: String?) {
             }
             Row(Modifier.padding(top = 26.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 SwingLine()
-                Text(line ?: "Starting playback…", color = Color.White.copy(0.6f), fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                Text(line ?: "Starting playback…", color = Color.White.copy(0.9f), fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1)
             }
         }
     }
@@ -153,7 +153,7 @@ fun PlayFailedPicker(state: AppState, status: PlayStatus) {
     }) {
         DimmedArt(status.meta.background ?: status.video?.thumbnail ?: status.meta.poster, 0.5f)
         Column(Modifier.align(Alignment.BottomStart).padding(start = 48.dp, bottom = 48.dp).width(360.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Eyebrow("COULDN'T START", failureOrange)
+            if (status.choosing) Eyebrow("PLAY") else Eyebrow("COULDN'T START", failureOrange)
             ShowTitle(status.meta, 240.dp)
             status.video?.let { Text(AirCountdown.episodeLine(it), color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 2) }
             Text("Press Back to close", color = Color.White.copy(0.5f), fontSize = 12.sp)
@@ -164,13 +164,13 @@ fun PlayFailedPicker(state: AppState, status: PlayStatus) {
                 .glass(RoundedCornerShape(20.dp), Color.Black.copy(0.65f)).padding(top = 18.dp),
         ) {
             Row(Modifier.padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Icon(Icons.Filled.Warning, null, tint = failureOrange, modifier = Modifier.size(18.dp))
+                if (!status.choosing) Icon(Icons.Filled.Warning, null, tint = failureOrange, modifier = Modifier.size(18.dp))
                 Column {
                     Text(status.message, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
                     status.detail?.let { Text(it, color = Color.White.copy(0.65f), fontSize = 12.sp, maxLines = 2) }
                 }
             }
-            Text("CHOOSE ANOTHER", color = Color.White.copy(0.5f), fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp,
+            Text(if (status.choosing) "AVAILABLE STREAMS" else "CHOOSE ANOTHER", color = Color.White.copy(0.5f), fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp,
                 modifier = Modifier.padding(start = 20.dp, top = 14.dp))
             LazyColumn(Modifier.clip(RoundedCornerShape(20.dp)), state = rememberLazyListState((start - 1).coerceAtLeast(0)),
                 contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {

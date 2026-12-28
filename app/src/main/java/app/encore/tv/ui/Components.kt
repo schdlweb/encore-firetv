@@ -167,7 +167,9 @@ fun posterInMemory(ctx: android.content.Context, url: String): android.graphics.
 /** Loads small copies of posters into memory, and returns once they're there. */
 suspend fun prefetchThumbs(ctx: android.content.Context, urls: List<String>) = kotlinx.coroutines.coroutineScope {
     val loader = coil.Coil.imageLoader(ctx)
-    urls.forEach { launch { loader.execute(thumbRequest(ctx, it)) } }
+    urls.distinct().filter { posterInMemory(ctx, it) == null }.chunked(2).forEach { pair ->
+        kotlinx.coroutines.coroutineScope { pair.forEach { launch { loader.execute(thumbRequest(ctx, it)) } } }
+    }
 }
 
 private val tmdbSize = Regex("""(image\.tmdb\.org/t/p/)(original|w\d+)(/)""")
@@ -405,21 +407,21 @@ fun PosterCard(
     onLongClick: (() -> Unit)? = null,
 ) {
     val height = width * 1.5f
+    var noPoster by remember(meta.poster) { mutableStateOf(meta.poster == null) }
     Column(Modifier.width(width)) {
         LiftCard(onClick, modifier.width(width).height(height), fill = posterPlaceholder, onLongClick = onLongClick, onFocus = onFocus) {
             // While the poster loads: a plain card (no flash of the title first); the title only if there's no poster.
-            var noPoster by remember(meta.poster) { mutableStateOf(meta.poster == null) }
             if (noPoster) Box(Modifier.fillMaxSize().shaded(posterShade), contentAlignment = Alignment.Center) {
-                CardText(meta.name, noPosterStyle, Modifier.padding(10.dp), maxLines = 3)
+                CardText(meta.name, noPosterStyle, Modifier.padding(horizontal = 8.dp, vertical = 28.dp), maxLines = 2)
             } else RemoteImage(meta.poster, Modifier.fillMaxSize().shaded(posterShade), widthPx = POSTER_PX, onFailed = { noPoster = true })
             if (rank != null) CardText("$rank", rankStyle, Modifier.align(Alignment.TopStart).padding(start = 8.dp, top = 2.dp))
             val strip = remember(meta) { shortGenreStrip(meta) }
-            if (strip != null) CardText(strip, stripStyle, Modifier.align(Alignment.BottomStart).padding(horizontal = 6.dp, vertical = 7.dp))
+            if (!noPoster && strip != null) CardText(strip, stripStyle, Modifier.align(Alignment.BottomStart).padding(horizontal = 6.dp, vertical = 7.dp))
             if (badge != null) CardText(badge, badgeStyle, Modifier.align(Alignment.TopCenter).padding(top = 6.dp)
                 .background(Color.Black.copy(0.55f), RoundedCornerShape(4.dp)).padding(horizontal = 6.dp, vertical = 2.dp))
         }
         Spacer(Modifier.height(7.dp))
-        PosterCaption(meta.name, meta.year ?: " ")
+        PosterCaption(if (noPoster) shortGenreStrip(meta) ?: meta.type.replaceFirstChar { it.uppercase() } else meta.name, meta.year ?: " ")
     }
 }
 
@@ -502,7 +504,7 @@ fun EpisodeCard(
     }
 }
 
-/** A titled horizontal row of cards. */
+/** A titled horizontal row of cards. Items that share a [key] show once: a list with the same key twice crashes. */
 @Composable
 fun <T> ShelfRow(
     title: String?,
@@ -513,6 +515,7 @@ fun <T> ShelfRow(
     state: androidx.compose.foundation.lazy.LazyListState? = null,
     item: @Composable (index: Int, T) -> Unit,
 ) {
+    val unique = remember(items) { items.distinctBy(key) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         when {
             header != null -> header()
@@ -524,7 +527,7 @@ fun <T> ShelfRow(
             contentPadding = PaddingValues(horizontal = Theme.gutter, vertical = 10.dp),
             horizontalArrangement = Arrangement.spacedBy(spacing),
         ) {
-            itemsIndexed(items, key = { _, it -> key(it) }, contentType = { _, _ -> "card" }) { i, it -> item(i, it) }
+            itemsIndexed(unique, key = { _, it -> key(it) }, contentType = { _, _ -> "card" }) { i, it -> item(i, it) }
         }
     }
 }
@@ -539,6 +542,7 @@ fun ListRow(
     modifier: Modifier = Modifier,
     /** Something about it didn't work: outlined in red, with the reason. */
     failure: String? = null,
+    compact: Boolean = false,
 ) {
     val shape = RoundedCornerShape(12.dp)
     val red = Color(0xFFE5484D)
@@ -557,8 +561,10 @@ fun ListRow(
     ) {
         Row(Modifier.padding(horizontal = 16.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                if (!subtitle.isNullOrBlank()) Text(subtitle, fontSize = 11.sp, modifier = Modifier.padding(top = 2.dp).alpha(0.7f))
+                Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                    maxLines = if (compact) 2 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
+                if (!subtitle.isNullOrBlank()) Text(subtitle, fontSize = 11.sp, modifier = Modifier.padding(top = 2.dp).alpha(0.7f),
+                    maxLines = if (compact) 3 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis)
                 if (failure != null) Text("Didn't work: $failure", color = red, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 2,
                     modifier = Modifier.padding(top = 3.dp))
             }
@@ -571,9 +577,10 @@ fun ListRow(
 @Composable
 fun StreamListRow(s: app.encore.tv.addon.StreamItem, failure: String?, onClick: () -> Unit, modifier: Modifier = Modifier, playing: Boolean = false) =
     ListRow(
-        title = (if (playing) "✓  " else "") + s.headline.lines().joinToString("  "),
-        subtitle = s.details.lines().take(3).joinToString("  ·  "),
-        trailing = s.videoSize?.let { "%.1f GB".format(it / 1e9) },
+        title = (if (playing) "✓  " else "") + remember(s) { s.headline.lines().joinToString("  ") },
+        subtitle = remember(s) { s.details.lineSequence().take(3).joinToString("  ·  ") },
+        trailing = remember(s.videoSize) { s.videoSize?.let { "%.1f GB".format(it / 1e9) } },
+        compact = true,
         onClick = onClick, modifier = modifier, failure = failure,
     )
 

@@ -110,5 +110,32 @@ class PortedChecks {
         assertEquals(listOf("z"), AddonClient.realTitles(listOf(real, stub)).map { it.id })
         assertTrue(runCatching { AddonClient.realTitles(listOf(stub)) }.isFailure)
         assertEquals(0, AddonClient.realTitles(emptyList()).size)
+        val again = real.copy(name = "Dune, again")
+        assertEquals(listOf("Dune", "[DragsterPS] Kaguya-sama S01 [720p]"), AddonClient.realTitles(listOf(real, fansub, again)).map { it.name })
+    }
+
+    // From Tests/main.swift "Anime backdrops".
+    @Test fun animeBackdrops() {
+        fun id(u: String) = app.encore.tv.addon.AnimeBackdrops.imdbIdOf(u)
+        assertEquals("tt2703720", id("https://images.metahub.space/background/medium/tt2703720/img"))
+        assertNull(id("https://images.metahub.space/poster/medium/tt2703720/img"))
+        assertNull(id("https://example.com/images.metahub.space/background/medium/tt1/img"))
+        fun mal(json: String) = app.encore.tv.addon.AnimeBackdrops.malOf(
+            app.encore.tv.addon.LenientJson.parseToJsonElement(json) as kotlinx.serialization.json.JsonArray)
+        assertEquals(14813, mal("""[{"myanimelist":23847,"media":"TV","thetvdb-season":2},{"myanimelist":14813,"media":"TV","thetvdb-season":1}]"""))
+        assertEquals(5114, mal("""[{"myanimelist":5114}]"""))
+        assertNull(mal("[]"))
+    }
+
+    // From Tests/main.swift "Saved answers don't stick".
+    @Test fun savedAnswersDontStick() {
+        val day = 86_400_000L; val now = 1_800_000_000_000L
+        fun due(answer: String, at: Long) = app.encore.tv.addon.AnimeBackdrops.isDue(answer, at, now)
+        assertTrue("saved before dates were", due("", 0))
+        assertFalse(due("", now - 2 * day)); assertTrue(due("", now - 4 * day)); assertFalse(due("https://x/a.jpg", 0))
+        fun old(url: String, days: Int) = app.encore.tv.addon.FreshArtwork.isOutdated(url, now - days * day, now)
+        assertFalse(old("https://live.metahub.space/poster/medium/tt1/img", 6))
+        assertTrue(old("https://live.metahub.space/poster/medium/tt1/img", 8))
+        assertFalse(old("https://artworks.thetvdb.com/a.jpg", 99)); assertFalse(old("https://notmetahub.space/a", 99))
     }
 }

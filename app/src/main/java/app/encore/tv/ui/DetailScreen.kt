@@ -74,6 +74,8 @@ fun DetailScreen(state: AppState, preview: Meta) {
     // The addon's answer shows while missing anime seasons are still being looked up.
     val known = state.knownMeta(preview.type, preview.id)
     LaunchedEffect(known) { if (loading && known != null) meta = preview.mergedWith(known) }
+    // A movie's streams don't depend on its details, so they're asked for right away.
+    LaunchedEffect(preview.id) { if (preview.type == "movie") state.prewarm(preview, null, afterMs = 0) }
     val (target, playLabel) = state.resumeTarget(meta)
     LaunchedEffect(meta.id, target?.id, loading) { if (!loading) state.prewarm(meta, target, afterMs = 200) } // Play is often the next press
 

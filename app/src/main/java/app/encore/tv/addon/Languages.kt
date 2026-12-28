@@ -117,6 +117,22 @@ object Languages {
         }
     }
 
+    // MARK: Preferred languages, picked by name
+
+    val common = listOf("eng", "jpn", "kor", "chi", "spa", "fre", "ger", "ita", "por", "hin", "tel", "tam", "ara", "rus",
+        "tur", "pol", "dut", "swe", "nor", "dan", "fin", "tha", "vie", "ind")
+
+    /** The codes in a saved list, one per language ("en,eng" is one). A code nobody knows is kept as it is. */
+    fun chosen(list: String): List<String> =
+        list.split(",").map { it.trim() }.filter { it.isNotEmpty() }.distinctBy { main(it) ?: it }
+
+    fun same(a: String, b: String) = (main(a) ?: a) == (main(b) ?: b)
+
+    /** Takes the language out if it's in the list, else adds it last. */
+    fun toggled(code: String, list: String): String = chosen(list).let { l ->
+        if (l.any { same(it, code) }) l.filterNot { same(it, code) } else l + code
+    }.joinToString(",")
+
     // MARK: Codes
 
     /** One code per language, whatever the file calls it: "fre", "fra" and "fr-FR" are all "fr". null if untagged. */

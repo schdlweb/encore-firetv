@@ -184,9 +184,9 @@ class ScrollingChecks {
         app.encore.tv.addon.CatalogDef("movie", "c$i", "Catalog $i", emptyList()),
         if (loaded) List(15) { Meta(id = "$i-$it", type = "movie", name = "T $i-$it", background = "file:///b$i-$it") } else emptyList(), loading = !loaded)
 
-    private fun home(backTo: String? = null, loaded: (Int) -> Boolean) {
+    private fun home(backTo: String? = null, reorder: Boolean = false, loaded: (Int) -> Boolean) {
         state = app.encore.tv.store.AppState(androidx.test.core.app.ApplicationProvider.getApplicationContext())
-        AppState_set("rows", List(16) { homeRow(it, loaded(it)) })
+        AppState_set("rows", List(16) { homeRow(it, loaded(it)) }.let { if (reorder) listOf(it[1], it[0]) + it.drop(2) else it })
         AppState_set("heroes", List(3) { Meta(id = "h$it", type = "movie", name = "Hero $it") })
         state.homeFocusKey = backTo
         compose.setContent { EncoreTheme { app.encore.tv.ui.HomeScreen(state) } }
@@ -239,6 +239,79 @@ class ScrollingChecks {
         home(backTo = "movie|c0|0-2") { true }
         assertEquals("movie|c0|0-2", state.homeFocusKey); homePinned()
         press(KeyEvent.KEYCODE_DPAD_RIGHT); assertEquals("movie|c0|0-3", state.homeFocusKey)
+    }
+
+    @Test fun `queued library writes finish in order before reopening`() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.app.Application>()
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main)
+        val library = app.encore.tv.store.WatchStore(context, scope, "queue")
+        val movie = Meta("id", "movie", "Film")
+        repeat(5) {
+            library.record(movie, null, 100.0 + it, 500.0)
+            library.flushNow()
+        }
+        val reopened = kotlinx.coroutines.runBlocking(app.encore.tv.store.WatchStore.storage) {
+            app.encore.tv.store.WatchStore(context, scope, "queue")
+        }
+        assertEquals(104.0, reopened.continueWatching.single().position, 0.0)
+    }
+
+    @Test fun `a failed row recovering above focus keeps the same title`() {
+        home(backTo = "movie|c1|1-0") { true }
+        AppState_set("rows", List(16) { if (it == 0) homeRow(it, false).copy(loading = false, error = "Offline") else homeRow(it, true) })
+        compose.waitForIdle()
+        AppState_set("rows", List(16) { homeRow(it, true) })
+        compose.waitForIdle()
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        assertEquals("movie|c1|1-1", state.homeFocusKey)
+    }
+
+    @Test fun `left from the first poster opens navigation and right returns`() {
+        home(backTo = "movie|c0|0-0") { true }
+        press(KeyEvent.KEYCODE_DPAD_LEFT)
+        assertTrue(onScreen("Home"))
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        assertEquals("movie|c0|0-1", state.homeFocusKey)
+    }
+
+    /** Row 0 with title 0-9 sent again straight after itself, and 0-1 again near the end. */
+    private fun repeatedRow() = homeRow(0, true).let { r -> r.copy(items = r.items.take(10) + r.items[9] + r.items.drop(10) + r.items[1]) }
+
+    @Test fun `a title an addon sends twice in a row shows once and never crashes`() {
+        home { true }
+        AppState_set("rows", listOf(repeatedRow()) + List(15) { homeRow(it + 1, true) }); compose.waitForIdle()
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
+        for (i in 1..14) { press(KeyEvent.KEYCODE_DPAD_RIGHT); assertEquals("movie|c0|0-$i", state.homeFocusKey) }
+        press(KeyEvent.KEYCODE_DPAD_RIGHT); assertEquals("movie|c0|0-14", state.homeFocusKey) // no second 0-1
+    }
+
+    @Test fun `coming back to a title sent twice lands on it`() {
+        state = app.encore.tv.store.AppState(androidx.test.core.app.ApplicationProvider.getApplicationContext())
+        AppState_set("rows", listOf(repeatedRow()) + List(15) { homeRow(it + 1, true) })
+        state.homeFocusKey = "movie|c0|0-1"
+        compose.setContent { EncoreTheme { app.encore.tv.ui.HomeScreen(state) } }
+        compose.mainClock.advanceTimeBy(300); compose.waitForIdle()
+        assertEquals("movie|c0|0-1", state.homeFocusKey)
+        press(KeyEvent.KEYCODE_DPAD_RIGHT); assertEquals("movie|c0|0-2", state.homeFocusKey)
+    }
+
+    @Test fun `search results with a repeated title show it once`() {
+        state = app.encore.tv.store.AppState(androidx.test.core.app.ApplicationProvider.getApplicationContext())
+        val film = Meta(id = "tt1", type = "movie", name = "Twice")
+        state.searchResults = listOf(app.encore.tv.addon.SearchService.Section("Movies", listOf(film, film, film.copy(id = "tt2", name = "Other"))))
+        state.searchQuery = "twice"; state.searchedFor = "twice"
+        compose.setContent { EncoreTheme { app.encore.tv.ui.SearchScreen(state) } }
+        compose.waitForIdle()
+        assertEquals(1, compose.onAllNodes(androidx.compose.ui.test.hasText("Twice"), useUnmergedTree = true).fetchSemanticsNodes().size)
+        assertTrue(onScreen("Other"))
+    }
+
+    @Test fun `a reordered catalog restores the title by ID`() {
+        home(backTo = "movie|c0|0-2", reorder = true) { true }
+        assertEquals("movie|c0|0-2", state.homeFocusKey)
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        assertEquals("movie|c0|0-3", state.homeFocusKey)
     }
 
     @Test fun `single presses walk down Home`() {
@@ -472,6 +545,30 @@ class ScrollingChecks {
     }
     private fun focusedText() = compose.onAllNodes(androidx.compose.ui.test.SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.Focused, true))
         .fetchSemanticsNodes().joinToString { it.config.getOrElseNullable(androidx.compose.ui.semantics.SemanticsProperties.Text) { null }?.joinToString(" ") ?: "field" }
+
+    @Test fun `languages are picked by name, and Back returns to that setting`() {
+        state = app.encore.tv.store.AppState(androidx.test.core.app.ApplicationProvider.getApplicationContext())
+        state.settings.preferredAudioLanguages = "ja"; state.settings.subtitleLanguage = "eng"
+        state.open(app.encore.tv.store.Screen.Settings)
+        compose.setContent { EncoreTheme { when (val s = state.screen) {
+            is app.encore.tv.store.Screen.LanguagePick -> app.encore.tv.ui.LanguagePickScreen(state, s.audio)
+            else -> app.encore.tv.ui.SettingsScreen(state)
+        } } }
+        fun settle() { compose.mainClock.advanceTimeBy(600); compose.waitForIdle() }
+        fun downTo(text: String) { var n = 0; while (text !in focusedText() && n++ < 40) press(KeyEvent.KEYCODE_DPAD_DOWN); assertTrue(focusedText(), text in focusedText()) }
+        settle()
+        downTo("Tried in order"); assertTrue(focusedText(), "Japanese" in focusedText())
+        press(KeyEvent.KEYCODE_DPAD_CENTER); settle(); assertTrue(focusedText(), "Japanese" in focusedText())
+        downTo("Korean"); press(KeyEvent.KEYCODE_DPAD_CENTER)
+        assertEquals("ja,kor", state.settings.preferredAudioLanguages)
+        compose.runOnUiThread { state.back() }; settle()
+        assertTrue(focusedText(), "Japanese, Korean" in focusedText())
+        downTo("Language"); press(KeyEvent.KEYCODE_DPAD_CENTER); settle()
+        assertTrue(focusedText(), "English" in focusedText())
+        downTo("Spanish"); press(KeyEvent.KEYCODE_DPAD_CENTER); settle()
+        assertEquals("spa", state.settings.subtitleLanguage)
+        assertTrue(focusedText(), "Spanish" in focusedText() && state.screen == app.encore.tv.store.Screen.Settings)
+    }
 
     @Test fun `signing in and out far down Settings keeps the highlight there`() {
         state = app.encore.tv.store.AppState(androidx.test.core.app.ApplicationProvider.getApplicationContext())

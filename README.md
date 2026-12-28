@@ -11,6 +11,8 @@ Kotlin with Jetpack Compose for TV and Media3 ExoPlayer.
 ./install.sh <fire-tv-ip> "https://…/manifest.json"   # …and hand it your manifest URL
 ```
 
+The regular app asks you to confirm the addon host when setup arrives over ADB. New profiles can opt into sharing the previous profile’s addon if that profile has no PIN.
+
 On the Fire TV first: **Settings → My Fire TV → About**, click the device name 7 times to unlock
 Developer Options. Then in **Developer Options** turn on **ADB Debugging** and **Install unknown apps**.
 Its IP address is under **About → Network**.
@@ -36,6 +38,11 @@ The one thing outside this folder is adb's key in `~/.android`; delete that fold
   "all caught up" screen says when the next one airs.
 - Detail: seasons/episodes with progress, mark watched, cast, Play/Resume. Hold OK on an episode for: choose a
   stream, mark watched/unwatched, mark watched up to here.
+- Play resumes on last time's stream while the addon's list is still loading. Two streams are checked at a
+  time, and one that's ready waits at most a second for a better one.
+- An anime's background comes from the addon's anime entry rather than Metahub, whose art isn't vetted.
+- Preferred audio and subtitle languages are picked by name in Settings.
+- Metahub artwork, which changes at the same address, is refreshed behind the saved copy after a week.
 - Search: IMDb (movies, shows) + AniList (anime), like the Mac app.
 - Play: the Mac app's stream ranking, wrong-episode detection (ARM + AniList) and debrid link checking,
   ported as-is (`app/src/main/java/app/encore/tv/addon/`). Ported tests: `./gradlew testDebugUnitTest`.

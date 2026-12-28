@@ -107,6 +107,7 @@ class AssSubtitleTextureView : TextureView, AssSubtitleRender, TextureView.Surfa
         private val MSG_SURFACE_SIZE_CHANGED = 3
         private val MSG_RELEASE = 4
 
+        @Volatile private var stopping = false
         private lateinit var handler: Handler
 
         private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
@@ -121,6 +122,7 @@ class AssSubtitleTextureView : TextureView, AssSubtitleRender, TextureView.Surfa
         }
 
         fun requestRender(timestampNanos: Long) {
+            if (!isAlive || stopping) return
             handler.removeMessages(MSG_DRAW)
             handler.obtainMessage(MSG_DRAW, timestampNanos).sendToTarget()
         }
@@ -184,6 +186,7 @@ class AssSubtitleTextureView : TextureView, AssSubtitleRender, TextureView.Surfa
         }
 
         private fun releaseInternal() {
+            stopping = true
             if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
                 try {
                     render.onSurfaceDestroyed()
@@ -203,37 +206,6 @@ class AssSubtitleTextureView : TextureView, AssSubtitleRender, TextureView.Surfa
 
     private class AssRender(private val assHandler: AssHandler) : Renderer {
 
-        private val TAG = "AssRender"
-
-        private val vertexShaderCode = """
-            attribute vec4 a_Position;
-            attribute vec2 a_TexCoord;
-            varying vec2 v_TexCoord;
-            void main() {
-                gl_Position = a_Position;
-                v_TexCoord = a_TexCoord.xy;
-            }
-        """.trimIndent()
-
-        // alpha
-        private val fragmentShaderCode = """
-            precision mediump float;
-            varying vec2 v_TexCoord;
-            uniform sampler2D u_Texture;
-            uniform vec4 u_Color;
-            void main() {
-                float alpha = texture2D(u_Texture, v_TexCoord).a;
-                gl_FragColor = vec4(u_Color.rgb, u_Color.a * alpha);
-            }
-        """.trimIndent()
-
-        private val rectangleCoords = floatArrayOf(
-            -1f,  1f,  // Top left
-            1f,  1f,  // Top right
-            -1f, -1f,  // Bottom left
-            1f, -1f   // Bottom right
-        )
-
         private val textureCoords = floatArrayOf(
             0f, 0f,  // Top left
             1f, 0f,  // Top right
@@ -249,61 +221,34 @@ class AssSubtitleTextureView : TextureView, AssSubtitleRender, TextureView.Surfa
 
         private var renderSize = Size.ZERO
 
-        private lateinit var glProgram: GlProgram
-
-        private var vertexBufferId = 0
-
         private var texCoordBufferId = 0
-
-        // Whether GL_EXT_unpack_subimage is supported.
-        // When supported, native createTexture can use GL_UNPACK_ROW_LENGTH_EXT directly.
-        // Otherwise, fallback to bitmap upload on the Kotlin side.
-        private var useNativeTexture = false
+        private var boxLocation = -1
 
         override fun onSurfaceCreated() {
-            // Detect GL_EXT_unpack_subimage support.
-            // Native createTexture relies on this extension for stride-aware texture upload.
-            // On GPUs that don't support it (e.g. Mali-470), fallback to bitmap mode.
-            val extensions = GLES20.glGetString(GLES20.GL_EXTENSIONS) ?: ""
-            useNativeTexture = "GL_EXT_unpack_subimage" in extensions
-            if (!useNativeTexture) {
-                Log.w(TAG, "GL_EXT_unpack_subimage not supported, fallback to bitmap texture upload")
-            }
-
-            glProgram = GlProgram(vertexShaderCode, fragmentShaderCode)
-            GlUtil.checkGlError()
-
-            val vertexBuffer = ByteBuffer.allocateDirect(rectangleCoords.size * 4)
-                .order(ByteOrder.nativeOrder())
-                .asFloatBuffer()
-                .put(rectangleCoords)
-            vertexBuffer.position(0)
-
+            // The shader derives positions directly from the texture corners. An unused
+            // position attribute is optimized out and enabling location -1 kills the GL thread.
+            val program = GlProgram(partVertex, rgbaFragment)
+            rgbaProgram = program
+            program.use()
+            boxLocation = program.getUniformLocation("u_Box")
+            val corners = program.getAttributeArrayLocationAndEnable("a_TexCoord")
             val texCordBuffer = ByteBuffer.allocateDirect(textureCoords.size * 4)
                 .order(ByteOrder.nativeOrder())
                 .asFloatBuffer()
                 .put(textureCoords)
             texCordBuffer.position(0)
 
-            val buffers = IntArray(2)
-            GLES20.glGenBuffers(2, buffers, 0)
-            vertexBufferId = buffers[0]
-            texCoordBufferId = buffers[1]
-            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vertexBufferId)
-            GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, rectangleCoords.size * 4, vertexBuffer, GLES20.GL_STATIC_DRAW)
-            GlUtil.checkGlError()
+            val buffers = IntArray(1)
+            GLES20.glGenBuffers(1, buffers, 0)
+            texCoordBufferId = buffers[0]
             GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, texCoordBufferId)
             GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, textureCoords.size * 4, texCordBuffer, GLES20.GL_STATIC_DRAW)
             GlUtil.checkGlError()
-            // ALPHA_8 need set pixel store to 1
-            // Or the render result may error or crash
-            GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+            GLES20.glVertexAttribPointer(corners, 2, GLES20.GL_FLOAT, false, 0, 0)
             GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
-
-            // enable blend
             GLES20.glEnable(GLES20.GL_BLEND)
-            // set blend mode
-            GLES20.glBlendFuncSeparate(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA, GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+            GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+            GlUtil.checkGlError()
         }
 
         override fun onSurfaceChanged(width: Int, height: Int) {
@@ -317,81 +262,94 @@ class AssSubtitleTextureView : TextureView, AssSubtitleRender, TextureView.Surfa
         /** (Encore) The last frame drawn, so an unchanged frame isn't uploaded and drawn again. */
         private var lastFrame: io.github.peerless2012.ass.media.ParallelAssPool.Composite? = null
 
-        // (Encore) One texture, reused: each merged frame is uploaded into it with a single call.
+        // (Encore) One texture the size of the picture, reused: each part goes in at its own place, with a single call.
         private var frameTex = 0
         private var frameTexW = 0
         private var frameTexH = 0
         private var rgbaProgram: GlProgram? = null
 
+        /** u_Box: a part's left, top, right and bottom, as fractions of the picture. */
+        private val partVertex = """
+            attribute vec2 a_TexCoord;
+            uniform vec4 u_Box;
+            varying vec2 v_TexCoord;
+            void main() {
+                v_TexCoord = mix(u_Box.xy, u_Box.zw, a_TexCoord);
+                gl_Position = vec4(v_TexCoord.x * 2.0 - 1.0, 1.0 - v_TexCoord.y * 2.0, 0.0, 1.0);
+            }
+        """.trimIndent()
+
+        // Full precision where there is some: with less, pixels at the far side of a 1920 wide texture blur.
         private val rgbaFragment = """
+            #ifdef GL_FRAGMENT_PRECISION_HIGH
+            precision highp float;
+            #else
             precision mediump float;
+            #endif
             varying vec2 v_TexCoord;
             uniform sampler2D u_Texture;
             void main() { gl_FragColor = texture2D(u_Texture, v_TexCoord); }
         """.trimIndent()
 
+        private fun useTexture(w: Int, h: Int) {
+            if (frameTex == 0 || frameTexW != w || frameTexH != h) {
+                if (frameTex != 0) GlUtil.deleteTexture(frameTex)
+                val ids = IntArray(1)
+                GLES20.glGenTextures(1, ids, 0)
+                frameTex = ids[0]
+                // Glyph edges already have antialiasing from libass. Avoid a second pass at 1:1.
+                val sampleFilter = if (surfaceSize.width == w && surfaceSize.height == h)
+                    GLES20.GL_NEAREST else GLES20.GL_LINEAR
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, frameTex)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, sampleFilter)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, sampleFilter)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+                frameTexW = w; frameTexH = h
+            } else GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, frameTex)
+        }
+
         override fun onDrawFrame(timestampNanos: Long): Boolean {
-            val pooled = assHandler.pool.frameFor(timestampNanos / 1000)
+            val pool = assHandler.pool
+            val pooled = pool.frameFor(timestampNanos / 1000)
             val force = forceNextRender
             forceNextRender = false
             if (pooled == null && !force) return false
-            if (pooled === lastFrame && !force) return false
+            // The same picture, maybe drawn by another worker: it's on screen already.
+            if (pooled != null && pooled.looksLike(lastFrame) && !force) return false
             lastFrame = pooled
-            assHandler.pool.markDisplayed(pooled)
-            val bitmap = pooled?.bitmap?.takeIf { !it.isRecycled }
+            pool.markDisplayed(pooled)
+            val parts = pooled?.parts.orEmpty().filter { !it.bitmap.isRecycled }
 
             // no content && surface already clean
-            if (bitmap == null && !surfaceDirty) return false
+            if (parts.isEmpty() && !surfaceDirty) return false
 
             val drawStart = System.nanoTime()
             var uploadNs = 0L
             GlUtil.clearFocusedBuffers()
-            surfaceDirty = false
-            if (bitmap != null) {
-                surfaceDirty = true
-                val program = rgbaProgram ?: GlProgram(vertexShaderCode, rgbaFragment).also { rgbaProgram = it }
-                program.use()
-                val aPosition = program.getAttributeArrayLocationAndEnable("a_Position")
-                GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vertexBufferId)
-                GLES20.glVertexAttribPointer(aPosition, 2, GLES20.GL_FLOAT, false, 0, 0)
-                val aTexCoord = program.getAttributeArrayLocationAndEnable("a_TexCoord")
-                GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, texCoordBufferId)
-                GLES20.glVertexAttribPointer(aTexCoord, 2, GLES20.GL_FLOAT, false, 0, 0)
-                GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
-
-                val u = System.nanoTime()
-                if (frameTex == 0 || frameTexW != bitmap.width || frameTexH != bitmap.height) {
-                    if (frameTex != 0) GlUtil.deleteTexture(frameTex)
-                    val ids = IntArray(1)
-                    GLES20.glGenTextures(1, ids, 0)
-                    frameTex = ids[0]
-                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, frameTex)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-                    GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4)
-                    android.opengl.GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
-                    GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
-                    frameTexW = bitmap.width; frameTexH = bitmap.height
-                } else {
-                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, frameTex)
-                    GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4)
-                    android.opengl.GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, bitmap)
-                    GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+            GLES20.glViewport(0, 0, surfaceSize.width, surfaceSize.height)
+            surfaceDirty = parts.isNotEmpty()
+            if (parts.isNotEmpty()) {
+                val w = pool.renderWidth; val h = pool.renderHeight
+                useTexture(w, h)
+                GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4)
+                for (p in parts) {
+                    val r = p.x + p.bitmap.width; val b = p.y + p.bitmap.height
+                    if (r > w || b > h) continue // drawn before the screen's size changed
+                    val u = System.nanoTime()
+                    android.opengl.GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, p.x, p.y, p.bitmap)
+                    uploadNs += System.nanoTime() - u
+                    GLES20.glUniform4f(boxLocation, p.x.toFloat() / w, p.y.toFloat() / h, r.toFloat() / w, b.toFloat() / h)
+                    GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
                 }
-                uploadNs = System.nanoTime() - u
-                // Android bitmaps are premultiplied.
-                GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
-                GLES20.glViewport(0, 0, surfaceSize.width, surfaceSize.height)
-                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
                 GlUtil.checkGlError()
             }
-            GLES20.glViewport(0, 0, surfaceSize.width, surfaceSize.height)
-            assHandler.pool.statDraws++
-            assHandler.pool.statDrawNs += System.nanoTime() - drawStart
-            assHandler.pool.statUploadNs += uploadNs
+            pool.statDraws++
+            pool.statDrawNs += System.nanoTime() - drawStart
+            pool.statUploadNs += uploadNs
             return true
         }
 
@@ -399,11 +357,8 @@ class AssSubtitleTextureView : TextureView, AssSubtitleRender, TextureView.Surfa
             if (frameTex != 0) { GlUtil.deleteTexture(frameTex); frameTex = 0 }
             rgbaProgram?.delete(); rgbaProgram = null
             assHandler.pool.markDisplayed(null)
-            GlUtil.deleteBuffer(vertexBufferId)
             GlUtil.deleteBuffer(texCoordBufferId)
-            if (::glProgram.isInitialized) {
-                glProgram.delete()
-            }
+
         }
 
     }

@@ -1,3 +1,5 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
 package io.github.peerless2012.ass.media.widget
 
 import android.content.Context
@@ -25,6 +27,7 @@ class AssSubtitleCanvasView : View, AssSubtitleRender {
 
     private val assHandler: AssHandler
 
+    private val dst = RectF()
     private val paint = Paint().apply {
         xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_OVER)
     }
@@ -112,7 +115,7 @@ class AssSubtitleCanvasView : View, AssSubtitleRender {
                     if (scaleX == 1f && scaleY == 1f) {
                         canvas.drawBitmap(bitmap, frame.x.toFloat(), frame.y.toFloat(), paint)
                     } else {
-                        val dst = RectF(
+                        dst.set(
                             frame.x * scaleX,
                             frame.y * scaleY,
                             (frame.x + bitmap.width) * scaleX,

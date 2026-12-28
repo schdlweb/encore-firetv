@@ -39,9 +39,8 @@ object StreamRanking {
                 (if (wantsRegularEpisode && s.looksLikeExtra) 2 else 0) +
                 (if (penalizeDolbyVisionOnly && s.isDolbyVisionOnly) 1 else 0)
 
-        val ordered = grouped.withIndex()
-            .sortedWith(compareBy({ penalty(it.value) }, { it.index }))
-            .map { it.value }.toMutableList()
+        // Matching file names is slow, so each stream is scored once. (The sort keeps ties in order.)
+        val ordered = grouped.map { penalty(it) to it }.sortedBy { it.first }.map { it.second }.toMutableList()
         // The user's own pick (or what last played fine) beats the heuristics, unless it's
         // from another season/entry, so a wrong file played once can't stick.
         if (remembered != null && remembered.videoId == videoId) {

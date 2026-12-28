@@ -1,3 +1,5 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
 package app.encore.tv
 
 import android.app.Application
@@ -33,7 +35,6 @@ class EncoreApp : Application(), ImageLoaderFactory {
                     ass.createRender().release()
                     ass.release()
                 }
-                @OptIn(androidx.media3.common.util.UnstableApi::class)
                 for (type in listOf("video/hevc", "video/avc", "audio/eac3", "audio/ac3"))
                     androidx.media3.exoplayer.mediacodec.MediaCodecUtil.warmDecoderInfoCache(type, false, false)
             }
@@ -42,12 +43,16 @@ class EncoreApp : Application(), ImageLoaderFactory {
 
     // A modest memory cache: the 4K Plus has 2 GB of RAM shared with the video decoder.
     override fun newImageLoader() = ImageLoader.Builder(this)
+        .components {
+            add(app.encore.tv.addon.AnimeBackdrops(this@EncoreApp))
+            add(app.encore.tv.addon.FreshArtwork { coil.Coil.imageLoader(this@EncoreApp).diskCache })
+        }
         .memoryCache { MemoryCache.Builder(this).maxSizeBytes(48 * 1024 * 1024).build() }
         // Opaque images (posters, backdrops) decode at half the memory; logos keep their alpha.
         .allowRgb565(true)
         .diskCache { DiskCache.Builder().directory(cacheDir.resolve("images")).maxSizeBytes(300L * 1024 * 1024).build() }
-        // Artwork doesn't change: once it's on disk, use it, instead of asking the server again
-        // each time its (often short) cache headers lapse.
+        // Once artwork is on disk, use it, instead of asking the server again each time its (often
+        // short) cache headers lapse. The one site whose pictures change is seen to by FreshArtwork.
         .respectCacheHeaders(false)
         // OkHttp's default is 5 downloads at a time per host, so a screen of posters from one
         // image server trickled in. Like Nuvio, allow many at once, with short timeouts.
@@ -86,16 +91,28 @@ class MainActivity : ComponentActivity() {
      * adb shell am start -n app.encore.tv/.MainActivity --es manifest "https://…/manifest.json"
      */
     private fun handle(intent: Intent?) {
-        intent?.getStringExtra("manifest")?.takeIf { it.isNotBlank() }?.let { state.receiveManifest(it) }
+        intent?.getStringExtra("manifest")?.takeIf { it.isNotBlank() }?.let { url ->
+            if (BuildConfig.APPLICATION_ID.endsWith(".test")) state.receiveManifest(url)
+            else android.app.AlertDialog.Builder(this)
+                .setTitle("Connect to this addon?")
+                .setMessage("Use ${android.net.Uri.parse(url).host ?: "unknown host"} for the selected profile? This replaces its saved addon.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Connect") { _, _ -> state.receiveManifest(url) }
+                .show()
+         }
         // Only in the test copy (-PtestCopy): plays a file straight away.
         if (BuildConfig.APPLICATION_ID.endsWith(".test")) intent?.getStringExtra("play")?.let { 
-            state.playTest(it, intent.getStringExtra("file"), intent.getStringExtra("language"), intent.getIntExtra("languageMs", 0).toLong())
+            state.playTest(it, intent.getStringExtra("file"), intent.getStringExtra("language"), intent.getIntExtra("languageMs", 0).toLong(), intent.getStringExtra("alternate"))
+            // Exercise recovery on the isolated copy without disrupting Fire OS audio.
+            if (intent.getBooleanExtra("retryAudio", false)) state.playback?.let { request ->
+                android.os.Handler(mainLooper).postDelayed({ state.retryAudio(request, 6000, false, 1f) }, 6000)
+            }
             // Freezes the screen's thread for a while, to check what keeps moving regardless.
             intent.getIntExtra("freezeMs", 0).takeIf { it > 0 }?.let { ms ->
                 android.os.Handler(mainLooper).postDelayed({ android.util.Log.i("EncoreFreeze", "start"); Thread.sleep(ms.toLong()); android.util.Log.i("EncoreFreeze", "end") }, 400)
             }
          }
-        if (intent?.getBooleanExtra("benchmark_ass", false) == true) app.encore.tv.player.AssBenchmark.run()
+        if ((BuildConfig.DEBUG || BuildConfig.APPLICATION_ID.endsWith(".test")) && intent?.getBooleanExtra("benchmark_ass", false) == true) app.encore.tv.player.AssBenchmark.run()
     }
 
     override fun onStart() {

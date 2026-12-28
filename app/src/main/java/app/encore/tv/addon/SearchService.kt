@@ -1,6 +1,7 @@
 package app.encore.tv.addon
 
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonArray
@@ -17,21 +18,37 @@ import java.net.URLEncoder
 object SearchService {
     data class Section(val title: String, val items: List<Meta>)
 
-    suspend fun search(query: String): List<Section> = coroutineScope {
-        val imdb = async { imdbSearch(query) }
-        val anime = async { anilistSearch(query) }
-        val titles = imdb.await()
-        val animeTitles = anime.await()
-        // An anime that's also in the IMDb results shows once, as the show.
-        val imdbIds = titles.map { it.id }.toSet()
-        val duplicates = animeTitles.take(10).map { a ->
-            async { a.id.takeIf { a.malId?.let { imdbIdForMal(it) } in imdbIds } }
+    suspend fun search(query: String, publish: (List<Section>, Boolean) -> Unit) = coroutineScope {
+        val results = kotlinx.coroutines.channels.Channel<Pair<Boolean, List<Meta>?>>(2)
+        for (anime in listOf(false, true)) launch {
+            val items = try {
+                if (anime) anilistSearch(query) else imdbSearch(query)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) { null }
+            results.send(anime to items)
+        }
+        val sections = mutableListOf<Section>()
+        var failed = false
+        repeat(2) {
+            val (anime, items) = results.receive()
+            if (items == null) failed = true
+            else if (anime) sections.add(Section("Anime", items))
+            else {
+                sections.add(Section("Movies", items.filter { it.type == "movie" }))
+                sections.add(Section("Shows", items.filter { it.type == "series" }))
+            }
+            publish(sections.filter { it.items.isNotEmpty() }, failed)
+        }
+        val ids = sections.filter { it.title != "Anime" }.flatMap { it.items }.mapTo(HashSet()) { it.id }
+        val anime = sections.find { it.title == "Anime" } ?: return@coroutineScope
+        if (ids.isEmpty()) return@coroutineScope
+        val duplicates = anime.items.take(10).map { a ->
+            async { a.id.takeIf { a.malId?.let { imdbIdForMal(it) } in ids } }
         }.awaitAll().filterNotNull().toSet()
-        listOf(
-            Section("Movies", titles.filter { it.type == "movie" }),
-            Section("Shows", titles.filter { it.type == "series" }),
-            Section("Anime", animeTitles.filter { it.id !in duplicates }),
-        ).filter { it.items.isNotEmpty() }
+        if (duplicates.isNotEmpty()) publish(sections.map { section ->
+            if (section === anime) section.copy(items = section.items.filterNot { it.id in duplicates }) else section
+        }.filter { it.items.isNotEmpty() }, failed)
     }
 
     suspend fun imdbIdForMal(mal: Int): String? =
@@ -42,7 +59,7 @@ object SearchService {
         if (q.isEmpty()) return emptyList()
         val enc = URLEncoder.encode(q, "UTF-8").replace("+", "%20")
         val shard = if (q.first().isLetter()) q.first().toString() else "x"
-        val resp = Http.getJson("https://v3.sg.media-imdb.com/suggestion/$shard/$enc.json") as? JsonObject ?: return emptyList()
+        val resp = Http.getJson("https://v3.sg.media-imdb.com/suggestion/$shard/$enc.json") as? JsonObject ?: throw java.io.IOException("Search unavailable")
         return (resp["d"] as? JsonArray)?.mapNotNull { el ->
             val item = el as? JsonObject ?: return@mapNotNull null
             val id = item.str("id")?.takeIf { it.startsWith("tt") } ?: return@mapNotNull null
@@ -66,8 +83,8 @@ object SearchService {
               idMal format seasonYear averageScore genres title{romaji english} coverImage{extraLarge large} bannerImage}}}
         """.trimIndent()
         val body = buildJsonObject { put("query", gql); putJsonObject("variables") { put("s", query) } }
-        val resp = Http.postJson("https://graphql.anilist.co", body.toString()) as? JsonObject ?: return emptyList()
-        val media = resp.obj("data")?.obj("Page")?.get("media") as? JsonArray ?: return emptyList()
+        val resp = Http.postJson("https://graphql.anilist.co", body.toString()) as? JsonObject ?: throw java.io.IOException("Search unavailable")
+        val media = resp.obj("data")?.obj("Page")?.get("media") as? JsonArray ?: throw java.io.IOException("Search unavailable")
         return media.mapNotNull { el ->
             val m = el as? JsonObject ?: return@mapNotNull null
             // Streams resolve by MAL id; entries without one (mostly unreleased) can't play.

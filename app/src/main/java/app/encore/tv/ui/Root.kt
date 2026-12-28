@@ -87,6 +87,7 @@ fun Root(state: AppState, onExit: () -> Unit) {
                     is Screen.Detail -> DetailScreen(state, s.preview)
                     is Screen.Streams -> StreamsScreen(state, s.meta, s.video)
                     Screen.HomeRows -> HomeRowsScreen(state)
+                    is Screen.LanguagePick -> LanguagePickScreen(state, s.audio)
                 }
             }
         }
@@ -94,7 +95,7 @@ fun Root(state: AppState, onExit: () -> Unit) {
         // One loading screen, in one place, from "finding streams" until the player has a picture: moved or
         // built again as the player opens, its art would flash and its light would jump.
         val starting = when {
-            playback != null -> if (state.playerShowing) null else Starting(playback.meta, playback.video,
+            playback != null -> if (state.playerShowing || playback.replacing) null else Starting(playback.meta, playback.video,
                 when { playback.comingUp -> "COMING UP"; playback.startAt != null -> "RESUMING"; else -> "STARTING" }, playback.notice)
             status?.failed == false -> {
                 val id = status.video?.id ?: status.meta.id
@@ -111,6 +112,21 @@ fun Root(state: AppState, onExit: () -> Unit) {
             enter = if (playback != null || status?.comingUp == true) androidx.compose.animation.EnterTransition.None else fadeIn(),
             exit = fadeOut(androidx.compose.animation.core.tween(if (playback != null) 500 else 250)),
         ) { (starting ?: last[0])?.let { StartingScreen(it.meta, it.video, it.eyebrow, it.line) } }
+        if (playback == null && status?.failed == false) {
+            var slow by remember(status.meta.id, status.video?.id) { androidx.compose.runtime.mutableStateOf(false) }
+            LaunchedEffect(status.meta.id, status.video?.id) { kotlinx.coroutines.delay(6000); slow = true }
+            if (slow) Column(Modifier.align(Alignment.BottomEnd).padding(32.dp)
+                .background(Color.Black.copy(0.8f), RoundedCornerShape(14.dp)).padding(16.dp).width(260.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                status.failures.lastOrNull()?.let { Text(it.substringAfterLast(": "), color = Color.White, maxLines = 2) }
+                Text("Back to cancel", color = Color.White, fontSize = 14.sp)
+                if (status.streams.any { it.isPlayable }) {
+                    val pick = remember { FocusRequester() }
+                    PillButton("Choose a stream", state::choosePendingStream, Modifier.focusRequester(pick))
+                    LaunchedEffect(pick) { pick.requestFocus() }
+                }
+            }
+        }
         val failed = state.playStatus?.takeIf { it.failed && playback == null && state.profile != null }
         val canPick = failed?.streams?.any { it.isPlayable } == true
         if (failed != null && canPick) PlayFailedPicker(state, failed)

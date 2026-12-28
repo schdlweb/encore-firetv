@@ -323,13 +323,13 @@ private fun PosterPrefetch(glide: RowGlide, list: androidx.compose.foundation.la
             if (moving) return@collectLatest
             delay(250)
             val from = all.indexOfFirst { it.catalog.key in shown }.coerceAtLeast(0)
-            all.drop(from).take(8).forEach { r ->
+            all.drop(from).take(5).forEach { r ->
                 if (r.items.isEmpty() || r.catalog.key in done) return@forEach
                 prefetchImages(ctx, r.items.take(8).mapNotNull { it.poster }, POSTER_PX)
                 done += r.catalog.key
             }
-            all.drop((from - 4).coerceAtLeast(0)).take(36).forEach { r ->
-                if (r.items.isEmpty() || r.catalog.key in small) return@forEach
+            all.drop((from - 2).coerceAtLeast(0)).take(14).forEach { r ->
+                if (r.items.isEmpty() || r.catalog.key in small || r.catalog.key in done) return@forEach
                 prefetchThumbs(ctx, r.items.take(7).mapNotNull { it.poster })
                 small += r.catalog.key
             }

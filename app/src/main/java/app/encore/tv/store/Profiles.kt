@@ -45,10 +45,10 @@ class ProfileStore(private val context: Context) {
     private fun load(): ProfilesDisk = runCatching { json.decodeFromString<ProfilesDisk>(file.readText()) }.getOrElse { ProfilesDisk() }
 
     private fun save(d: ProfilesDisk) {
-        disk = d
         val tmp = File(file.parentFile, "profiles.json.tmp")
         tmp.writeText(json.encodeToString(ProfilesDisk.serializer(), d))
-        tmp.renameTo(file)
+        if (!tmp.renameTo(file)) throw java.io.IOException("Could not commit profiles")
+        disk = d
     }
 
     fun create(name: String, password: String?): Profile {
@@ -70,7 +70,8 @@ class ProfileStore(private val context: Context) {
 
     fun delete(id: String) {
         save(disk.copy(profiles = disk.profiles.filter { it.id != id }, lastUsed = disk.lastUsed.takeIf { it != id }))
-        File(context.filesDir, "library-$id.json").delete()
+        val library = File(context.filesDir, "library-$id.json")
+        WatchStore.storage.executor.execute { android.util.AtomicFile(library).delete() }
         context.deleteSharedPreferences("settings-$id")
     }
 

@@ -1,3 +1,5 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
 package app.encore.tv.player
 
 import android.view.KeyEvent as AKeyEvent
@@ -161,6 +163,7 @@ private class Diagnostics {
 fun PlayerScreen(state: AppState, req: PlaybackRequest) {
     val opening = remember(req) { StartTimer() }
     val ctx = LocalContext.current
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     val meta = req.meta
     val video = req.video
     val metaId = meta.id
@@ -187,8 +190,9 @@ fun PlayerScreen(state: AppState, req: PlaybackRequest) {
             .setSubtitleParserFactory(assParsers)
     }
     val player = remember(req) {
-        val renderers = DefaultRenderersFactory(ctx)
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON) // FFmpeg audio when the TV can't decode it
+        val renderers = (if (req.stereoRetry) StereoRenderers(ctx) else DefaultRenderersFactory(ctx))
+            .setExtensionRendererMode(if (req.stereoRetry) DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+                else DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
         // Start once 1 s is buffered (default 2.5 s):
         // a debrid link is usually fast enough that waiting longer only delays the picture. After a stall,
@@ -218,7 +222,7 @@ fun PlayerScreen(state: AppState, req: PlaybackRequest) {
     val position = remember(req) { mutableLongStateOf(0L) }
     var duration by remember { mutableLongStateOf(0L) }
     /** Play or pause as asked for: a short stall doesn't change it, so the icon doesn't flicker. */
-    var wantsPlay by remember { mutableStateOf(true) }
+    var wantsPlay by remember { mutableStateOf(!req.paused) }
     var buffering by remember { mutableStateOf(true) }
     var controls by remember { mutableStateOf(false) }
     var lastInput by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -226,6 +230,7 @@ fun PlayerScreen(state: AppState, req: PlaybackRequest) {
     var panel by remember { mutableStateOf<Panel?>(null) }
     var tracks by remember { mutableStateOf(Tracks.EMPTY) }
     var error by remember { mutableStateOf<String?>(null) }
+    var audioStoppedAt by remember { mutableStateOf<Long?>(null) }
     var segments by remember { mutableStateOf<List<SkipSegment>>(emptyList()) }
     var skipped by remember { mutableStateOf(setOf<String>()) }
     var dismissed by remember { mutableStateOf(setOf<String>()) }
@@ -238,7 +243,7 @@ fun PlayerScreen(state: AppState, req: PlaybackRequest) {
     var reportedPaused by remember { mutableStateOf<Boolean?>(null) }
     var lastReport by remember { mutableLongStateOf(0L) }
     var chapters by remember { mutableStateOf<List<MkvChapters.Chapter>?>(null) }
-    var speed by remember { mutableStateOf(1f) }
+    var speed by remember { mutableStateOf(req.speed) }
     var pendingSeek by remember { mutableStateOf<Long?>(null) }
     // Prime Video-style scrubbing: ◀/▶ pause and preview; it plays from there a moment after the last
     // press (or right away on OK); Back goes back. Rewind/fast-forward scrub at 3 speeds.
@@ -255,7 +260,7 @@ fun PlayerScreen(state: AppState, req: PlaybackRequest) {
      * up (unless a language was picked for this title before): see where it's settled, below.
      */
     var holding by remember(req) {
-        mutableStateOf(req.languageLookup != null && req.recovery == null && state.watch.trackChoice(metaId)?.audio == null)
+        mutableStateOf(req.languageLookup != null && !req.replacing && req.recovery == null && state.watch.trackChoice(metaId)?.audio == null)
     }
     var noticeVisible by remember { mutableStateOf(req.notice != null) }
 
@@ -279,8 +284,42 @@ fun PlayerScreen(state: AppState, req: PlaybackRequest) {
 
     fun save() {
         val d = player.duration
-        if (d > 0) state.watch.record(meta, video, player.currentPosition / 1000.0, d / 1000.0)
+        if (d > 0) state.watch.record(meta, video, (scrubOrigin ?: player.currentPosition) / 1000.0, d / 1000.0)
     }
+
+    /** Where, and how, another player should carry on from this one. */
+    fun handoff(): app.encore.tv.store.Handoff {
+        val pos = audioStoppedAt ?: pendingSeek ?: scrubOrigin ?: player.currentPosition
+        return app.encore.tv.store.Handoff(
+            if (!firstFrame && pos <= 0) ((req.startAt ?: 0.0) * 1000).toLong() else pos,
+            paused = when {
+                audioStoppedAt != null || holding -> false
+                scrubOrigin != null -> !scrubWasPlaying // scrubbing itself pauses
+                else -> !player.playWhenReady
+            }, speed)
+    }
+
+    fun recoverAudio(reason: String) {
+        if (state.playback !== req) return
+        val from = handoff()
+        val at = from.positionMs
+        android.util.Log.w("EncoreAudio", "$reason at ${at}ms, stereo=${req.stereoRetry}, mime=${player.audioFormat?.sampleMimeType}")
+        if (!state.retryAudio(req, at, from.paused, speed)) {
+            player.pause()
+            audioStoppedAt = at
+            panel = null
+            val audio = ctx.getSystemService(android.media.AudioManager::class.java)
+            val external = audio?.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS).orEmpty().any {
+                it.type != android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER &&
+                    it.type != android.media.AudioDeviceInfo.TYPE_UNKNOWN
+            }
+            error = if (!external && android.os.Build.MODEL.startsWith("AFT"))
+                "No external audio output detected. Turn on the TV or receiver, select the Fire TV input, then retry audio."
+            else "Audio output stopped. Retry audio or restart your Fire TV if this happens on every stream."
+        }
+    }
+
+    fun switchTo(stream: app.encore.tv.addon.StreamItem) = state.switchStream(req, stream) { handoff() }
 
     fun playEpisode(v: Video) {
         save()
@@ -311,7 +350,7 @@ fun PlayerScreen(state: AppState, req: PlaybackRequest) {
     fun cutOff() {
         val at = player.currentPosition / 1000.0
         save()
-        state.recoverFromCutoff(req, at)
+        state.recoverFromCutoff(req, at, speed)
     }
 
     fun startScrub() {
@@ -376,6 +415,7 @@ fun PlayerScreen(state: AppState, req: PlaybackRequest) {
         pendingSeek?.let { if (it != previewed) player.seekTo(it) }
         pendingSeek = null
         scrubOrigin = null
+        save()
         trick = 0
         if (play) player.play()
         poke()
@@ -409,7 +449,8 @@ fun PlayerScreen(state: AppState, req: PlaybackRequest) {
                 }
             }
             .build()
-        player.playWhenReady = !holding
+        if (req.speed != 1f) player.setPlaybackSpeed(req.speed)
+        player.playWhenReady = !holding && !req.paused
 
         // For `adb logcat -s EncorePlayer`: what the player did, and how much it had buffered.
         fun note(what: String) { android.util.Log.i("EncorePlayer", "$what at ${player.currentPosition / 1000}s, ${player.totalBufferedDuration} ms ahead") }
@@ -438,6 +479,7 @@ fun PlayerScreen(state: AppState, req: PlaybackRequest) {
                 player.videoFormat?.frameRate?.let { fps -> assHandler.pool.setFrameRate(fps) }
             }
             override fun onPlayerError(e: PlaybackException) {
+                if (isAudioFailure(e)) { recoverAudio(e.errorCodeName); return }
                 // A network error mid-playback is a cutoff, not a broken file: reconnect.
                 if (e.errorCode in 2000..2999 && player.currentPosition > 5_000) { cutOff(); return }
                 error = when (e.errorCode) {
@@ -460,7 +502,7 @@ fun PlayerScreen(state: AppState, req: PlaybackRequest) {
             }
             override fun onVideoDecoderInitialized(t: AnalyticsListener.EventTime, name: String, initMs: Long, durMs: Long) { diag.videoDecoder = name }
             override fun onAudioDecoderInitialized(t: AnalyticsListener.EventTime, name: String, initMs: Long, durMs: Long) { diag.audioDecoder = name }
-            override fun onDroppedVideoFrames(t: AnalyticsListener.EventTime, count: Int, elapsedMs: Long) { diag.droppedFrames += count }
+            override fun onDroppedVideoFrames(t: AnalyticsListener.EventTime, count: Int, elapsedMs: Long) { diag.droppedFrames += count; assHandler.pool.statDropped += count }
             override fun onBandwidthEstimate(t: AnalyticsListener.EventTime, loadMs: Int, bytes: Long, bitrate: Long) { diag.bandwidthBps = bitrate }
         }
         player.addListener(listener)
@@ -537,12 +579,20 @@ fun PlayerScreen(state: AppState, req: PlaybackRequest) {
 
     // Clock: position, autosave, sync reports.
     LaunchedEffect(player) {
+        val clock = PlaybackClock()
+        // Asleep or behind another app, a still clock isn't a fault.
+        fun inFront() = lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
         while (true) {
             val now = System.currentTimeMillis()
+            if (clock.stalled(android.os.SystemClock.elapsedRealtime(), player.currentPosition,
+                    inFront() && player.isPlaying && player.audioFormat != null && player.totalBufferedDuration >= 5000 &&
+                        !holding && scrubOrigin == null && state.switching == null && error == null)) {
+                recoverAudio("Buffered playback clock stalled")
+            }
             if (pendingSeek == null) position.longValue = player.currentPosition
             if (player.duration > 0 && player.duration != duration) duration = player.duration
             val pos = position.longValue / 1000.0
-            if (kotlin.math.abs(pos - lastSaved) > 10) { save(); lastSaved = pos }
+            if (scrubOrigin == null && kotlin.math.abs(pos - lastSaved) > 10) { save(); lastSaved = pos }
             // Tell AIOStreams and Simkl: the start, every pause and resume, and the position every 30 s.
             val d = player.duration / 1000.0
             if (!reportedStart && player.isPlaying) {
@@ -681,14 +731,20 @@ fun PlayerScreen(state: AppState, req: PlaybackRequest) {
 
     // "Buffering…" only for a real wait: not for a blip, nor for the previews while scrubbing.
     var showBuffering by remember { mutableStateOf(false) }
-    val waiting = firstFrame && buffering && scrubOrigin == null
+    val waiting = (firstFrame || req.replacing) && buffering && scrubOrigin == null
     LaunchedEffect(waiting) { delay(if (waiting) 500 else 250); showBuffering = waiting }
 
     fun handleBack() {
         when {
+            state.switching != null -> state.cancelSwitch()
             caughtUp != null -> backToTitle()
             scrubOrigin != null -> cancelScrub()
-            panel != null -> { val p = panel!!; panel = null; poke(); runCatching { returnFor(p).requestFocus() } }
+            panel != null -> {
+                val p = panel!!
+                panel = null
+                if (audioStoppedAt != null) error = "Audio output stopped. Check the TV or receiver and retry audio."
+                else { poke(); runCatching { returnFor(p).requestFocus() } }
+            }
             nextVisible -> nextHidden = true
             controls -> hideControls()
             else -> exit()
@@ -905,12 +961,13 @@ fun PlayerScreen(state: AppState, req: PlaybackRequest) {
                     }
                     Panel.STREAMS -> itemsIndexed(req.alternatives) { i, s ->
                         val f = remember { FocusRequester() }
-                        if (i == current) LaunchedEffect(Unit) { delay(60); runCatching { f.requestFocus() } }
+                        if (i == current) LaunchedEffect(Unit) { f.requestFocus() }
                         app.encore.tv.ui.StreamListRow(s, state.streamFailure(s), playing = i == current && s.id == req.stream.id,
                             modifier = if (i == current) Modifier.focusRequester(f) else Modifier, onClick = {
-                                save()
-                                state.endPlayback()
-                                state.requestPlay(meta, video, s, req.alternatives)
+                                if (s == req.stream && audioStoppedAt == null && player.playbackState == Player.STATE_READY) {
+                                    state.cancelReplacement()
+                                    close()
+                                } else switchTo(s)
                             })
                     }
                     Panel.EPISODES -> {
@@ -953,12 +1010,16 @@ fun PlayerScreen(state: AppState, req: PlaybackRequest) {
                     Spacer(Modifier.height(18.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         val idx = req.alternatives.indexOfFirst { it.id == req.stream.id }
-                        val nextStream = req.alternatives.getOrNull(idx + 1)
-                        if (nextStream != null) Pill("Try Next Stream", {
-                            save(); state.endPlayback(); state.requestPlay(meta, video, nextStream, req.alternatives)
+                        val nextStream = req.alternatives.drop(idx + 1).firstOrNull { it.isPlayable && state.streamFailure(it) == null }
+                        val stopped = audioStoppedAt
+                        if (stopped != null) Pill("Retry Audio", {
+                            state.reopenAudio(req, stopped, speed)
                         }, Modifier.focusRequester(focus), PillKind.PRIMARY)
-                        Pill("Choose Stream", { error = null; state.playerProblem = null; showControls(); panel = Panel.STREAMS },
-                            if (nextStream == null) Modifier.focusRequester(focus) else Modifier)
+                        if (nextStream != null && stopped == null) Pill(if (state.switching != null) "Checking…" else "Try Next Stream", {
+                            switchTo(nextStream)
+                        }, Modifier.focusRequester(focus), PillKind.PRIMARY)
+                        Pill("Choose Stream", { state.cancelReplacement(); error = null; state.playerProblem = null; showControls(); panel = Panel.STREAMS },
+                            if (nextStream == null && stopped == null) Modifier.focusRequester(focus) else Modifier)
                         Pill("Exit", { exit() })
                     }
                 }
@@ -1028,29 +1089,26 @@ internal fun Controls(
                 .padding(start = 40.dp, end = 40.dp, top = 40.dp, bottom = 24.dp),
         ) {
             if (scrubTarget != null && duration > 0) ScrubBubble(scrubTarget, scrubOrigin ?: scrubTarget, duration, trick)
-            Scrubber(position, duration, playing, segments, scrubFocus, onSeek, onToggle)
+            var focusedOption by remember { mutableStateOf<String?>(null) }
+            Scrubber(position, duration, playing, segments, scrubFocus, onSeek, onToggle) { focusedOption = null }
             Spacer(Modifier.height(12.dp))
-            // Options come and go (Skip Intro, Next Episode). The modifier chain keeps one shape so a
-            // shifted button keeps focus, and if the focused one goes away, focus moves to the first
-            // option rather than dropping to the progress bar (where ◀/▶ would scrub).
-            var lostKey by remember { mutableStateOf<String?>(null) }
-            var lostAt by remember { mutableLongStateOf(0L) }
+            // A removed lazy item may never receive a blur callback. Track the last
+            // actual focus destination and restore after the replacement is laid out.
             val keys = options.map { it.label.substringBefore(" ·") }
-            LaunchedEffect(keys) {
-                val k = lostKey ?: return@LaunchedEffect
-                if (k !in keys && System.currentTimeMillis() - lostAt < 500) { lostKey = null; delay(30); runCatching { optionsFocus.requestFocus() } }
+            LaunchedEffect(keys, focusedOption, dimmed) {
+                val previous = focusedOption ?: return@LaunchedEffect
+                if (!dimmed && previous !in keys) {
+                    androidx.compose.runtime.withFrameNanos { }
+                    if (keys.isEmpty()) scrubFocus.requestFocus() else optionsFocus.requestFocus()
+                }
             }
             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)) {
                 itemsIndexed(options, key = { _, o -> o.label.substringBefore(" ·") }) { i, o ->
                     val key = o.label.substringBefore(" ·")
                     val own = remember { FocusRequester() }
                     val own2 = remember { FocusRequester() }
-                    val wasFocused = remember { mutableStateOf(false) }
                     val m: Modifier = Modifier
-                        .onFocusChanged {
-                            if (it.hasFocus) wasFocused.value = true
-                            else if (wasFocused.value) { wasFocused.value = false; lostKey = key; lostAt = System.currentTimeMillis() }
-                        }
+                        .onFocusChanged { if (it.hasFocus) focusedOption = key }
                         .focusRequester(if (i == 0) optionsFocus else own)
                         .focusRequester(o.focus ?: own2)
                     IconOption(o, m)
@@ -1075,7 +1133,7 @@ private fun IconOption(o: Option, modifier: Modifier) {
         shape = androidx.tv.material3.ClickableSurfaceDefaults.shape(shape),
         scale = androidx.tv.material3.ClickableSurfaceDefaults.scale(focusedScale = 1.06f),
         colors = androidx.tv.material3.ClickableSurfaceDefaults.colors(
-            containerColor = Color.White.copy(alpha = 0.12f), contentColor = Color.White,
+            containerColor = Color.Black.copy(alpha = 0.65f), contentColor = Color.White,
             focusedContainerColor = Color.White, focusedContentColor = Color.Black,
         ),
     ) {
@@ -1100,7 +1158,7 @@ private fun ClockAndEnd(position: MutableLongState, duration: Long) {
         Text(fmt.format(java.util.Date(now)), color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
         if (duration > 0) {
             val end = now + (duration - position.longValue).coerceAtLeast(0)
-            Text("Ends at ${fmt.format(java.util.Date(end))}", color = Color.White.copy(0.7f), fontSize = 13.sp)
+            Text("Ends at ${fmt.format(java.util.Date(end))}", color = Color.White.copy(0.93f), fontSize = 14.sp)
         }
     }
 }
@@ -1112,13 +1170,13 @@ private fun ScrubBubble(target: Long, origin: Long, duration: Long, trick: Int) 
         val w = 150.dp
         val f = (target.toFloat() / duration).coerceIn(0f, 1f)
         Column(Modifier.offset(x = maxWidth * f - w / 2).width(w), horizontalAlignment = Alignment.CenterHorizontally) {
-            if (trick != 0) Text((if (trick > 0) "»" else "«").repeat(kotlin.math.abs(trick)) + "  ${listOf(2, 3, 4)[kotlin.math.abs(trick) - 1]}×",
+            if (trick != 0) Text((if (trick > 0) "»" else "«").repeat(kotlin.math.abs(trick)) + "  ${listOf(12, 40, 120)[kotlin.math.abs(trick) - 1]}×",
                 color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 6.dp))
             Text(formatTime(target), Modifier.background(Color.White, RoundedCornerShape(8.dp)).padding(horizontal = 14.dp, vertical = 6.dp),
                 color = Color.Black, fontSize = 17.sp, fontWeight = FontWeight.Bold)
             val d = (target - origin) / 1000
-            Text((if (d >= 0) "+" else "−") + formatTime(kotlin.math.abs(d) * 1000), color = Color.White.copy(0.75f), fontSize = 12.sp,
-                modifier = Modifier.padding(top = 4.dp))
+            if (d != 0L) Text((if (d >= 0) "+" else "−") + formatTime(kotlin.math.abs(d) * 1000), color = Color.White, fontSize = 14.sp,
+                modifier = Modifier.padding(top = 4.dp).background(Color.Black.copy(0.72f), RoundedCornerShape(4.dp)).padding(horizontal = 6.dp))
         }
     }
 }
@@ -1141,11 +1199,12 @@ private fun Scrubber(
     focus: FocusRequester,
     onSeek: (Boolean, Boolean) -> Unit,
     onToggle: () -> Unit,
+    onFocused: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
     val pos = position.longValue
     Row(
-        Modifier.focusRequester(focus).onFocusChanged { focused = it.isFocused }.focusable()
+        Modifier.focusRequester(focus).onFocusChanged { focused = it.isFocused; if (focused) onFocused() }.focusable()
             .onKeyEvent { e ->
                 if (e.type != KeyEventType.KeyDown) return@onKeyEvent false
                 when (e.key.nativeKeyCode) {

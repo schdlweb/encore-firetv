@@ -8,6 +8,8 @@ import app.encore.tv.addon.StreamItem
 import app.encore.tv.player.EncoreSans
 import app.encore.tv.player.qualityTags
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNotNull
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -22,6 +24,17 @@ class PlayerChecks {
         .setWidth(w).setHeight(h).setColorInfo(ColorInfo.Builder().setColorTransfer(transfer).build()).build()
     private fun audio(channels: Int, mime: String = MimeTypes.AUDIO_E_AC3, label: String? = null) =
         Format.Builder().setSampleMimeType(mime).setChannelCount(channels).setLabel(label).build()
+
+    @Test fun `buffered clock only trips after ten continuous stationary seconds`() {
+        val clock = app.encore.tv.player.PlaybackClock()
+        /** Checks as often as the player does, up to and including [to]; true if it tripped. */
+        fun until(from: Long, to: Long, position: Long, eligible: Boolean) = (from..to step 250).count { clock.stalled(it, position, eligible) } > 0
+        assertEquals(false, until(0, 9500, 100, true))
+        assertEquals(false, until(9750, 19500, 200, true)) // moved: counts afresh
+        assertEquals(false, until(19750, 30000, 200, false))
+        assertEquals(false, until(30250, 40000, 200, true))
+        assertEquals(true, clock.stalled(40250, 200, true))
+    }
 
     @Test fun tags() {
         assertEquals(listOf("4K", "HDR10", "Remux", "7.1"), qualityTags(video(3840, 1600, C.COLOR_TRANSFER_ST2084), audio(8, MimeTypes.AUDIO_DTS_HD), stream("A.2160p.BluRay.REMUX.mkv")))
@@ -99,5 +112,41 @@ class PlayerChecks {
         assertEquals(s(80), back.resolveSeekPositionUs(s(95), s(80), s(100)))
         assertEquals(s(104), forward.resolveSeekPositionUs(s(105), s(104), s(106)))
         assertEquals(s(94), back.resolveSeekPositionUs(s(95), s(94), s(96)))
+    }
+
+    @Test fun `sound counts as stuck after 10 s of standing still, never after sleep or a pause`() {
+        val clock = app.encore.tv.player.PlaybackClock()
+        var now = 0L
+        fun run(ms: Long, moving: Boolean = false, eligible: Boolean = true, from: Long = 5000): Boolean {
+            var hit = false
+            repeat((ms / 250).toInt()) { now += 250; if (clock.stalled(now, if (moving) now else from, eligible)) hit = true }
+            return hit
+        }
+        assertFalse(run(60_000, moving = true))
+        assertFalse(run(9_000)); assertFalse(run(60_000, eligible = false)); assertFalse(run(9_000))
+        now += 3_600_000 // the stick slept for an hour, with nothing checking the clock
+        assertFalse("waking up", run(5_000))
+        assertTrue(run(6_000))
+    }
+
+    @Test fun `the stereo retry can mix every layout`() {
+        for (channels in 1..8) {
+            val mix = app.encore.tv.player.stereoMix()
+            val out = mix.configure(androidx.media3.common.audio.AudioProcessor.AudioFormat(48000, channels, C.ENCODING_PCM_16BIT))
+            if (channels != 2) assertEquals("$channels channels", 2, out.channelCount)
+            mix.flush()
+            if (!mix.isActive) continue
+            // By Android's order for each layout: which speaker each channel belongs to.
+            val sides = mapOf(1 to "c", 3 to "lrc", 4 to "lrlr", 5 to "lrclr", 6 to "lrcclr", 7 to "lrcclrc", 8 to "lrcclrlr").getValue(channels)
+            for (only in 0 until channels) {
+                val input = java.nio.ByteBuffer.allocateDirect(channels * 2).order(java.nio.ByteOrder.nativeOrder())
+                for (c in 0 until channels) input.putShort(if (c == only) 20_000 else 0)
+                input.flip(); mix.queueInput(input)
+                val o = mix.output
+                val l = o.short.toInt(); val r = o.short.toInt()
+                val heard = when { l > 1000 && l == r -> 'c'; l > 1000 && r == 0 -> 'l'; r > 1000 && l == 0 -> 'r'; else -> '?' }
+                assertEquals("channel $only of $channels ($l, $r)", sides[only], heard)
+            }
+        }
     }
 }

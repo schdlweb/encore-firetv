@@ -1,6 +1,8 @@
 package app.encore.tv
 
 import app.encore.tv.addon.Languages
+import app.encore.tv.addon.readLimited
+import okhttp3.ResponseBody.Companion.toResponseBody
 import app.encore.tv.addon.unescapeHtml
 import app.encore.tv.addon.MkvChapters
 import app.encore.tv.addon.SegmentService
@@ -16,6 +18,18 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class NewFeatureChecks {
+    @Test fun decodedResponseLimits() {
+        assertEquals("abcd", "abcd".toResponseBody().readLimited(4))
+        val chunked = object : okhttp3.ResponseBody() {
+            val data = okio.Buffer().writeUtf8("abcde")
+            override fun contentType(): okhttp3.MediaType? = null
+            override fun contentLength() = -1L
+            override fun source() = data
+        }
+        org.junit.Assert.assertThrows(java.io.IOException::class.java) { chunked.readLimited(4) }
+        org.junit.Assert.assertThrows(java.io.IOException::class.java) { "abcde".toResponseBody().readLimited(4) }
+    }
+
     // Ported from Tests/main.swift "CutoffRecovery".
     @Test fun cutoffRecovery() {
         fun ending(p: Double, d: Double) = CutoffRecovery.isRealEnding(p, d)

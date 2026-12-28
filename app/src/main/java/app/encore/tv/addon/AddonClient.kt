@@ -17,9 +17,15 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resumeWithException
 
+// Limit decoded bytes even for gzip and chunked bodies without a Content-Length.
+internal fun okhttp3.ResponseBody.readLimited(limit: Long): String {
+    if (contentLength() > limit || source().request(limit + 1)) throw IOException("Response too large")
+    return string()
+}
+
 sealed class AddonException(message: String) : Exception(message) {
-    class BadUrl(s: String) : AddonException("That doesn't look like an addon manifest URL: $s")
-    class Http(code: Int, path: String) : AddonException("The addon returned HTTP $code for $path")
+    class BadUrl : AddonException("Check the addon manifest URL.")
+    class Http(val code: Int, path: String) : AddonException("The addon returned HTTP $code for $path")
 
     /** An addon behind AIOStreams failed (timed out, rate limited, down). */
     class Upstream(val addon: String, val detail: String?) :
@@ -47,18 +53,19 @@ object Http {
     suspend fun getJson(url: String, client: OkHttpClient = quick): JsonElement? = withContext(Dispatchers.IO) { runCatching {
         client.newCall(Request.Builder().url(url).build()).await().use { r ->
             if (!r.isSuccessful) return@use null
-            val body = withContext(Dispatchers.IO) { r.body?.string() } ?: return@use null
+            val body = withContext(Dispatchers.IO) { r.body?.readLimited(4L shl 20) } ?: return@use null
             LenientJson.parseToJsonElement(body)
         }
     }.getOrNull() }
 
-    suspend fun postJson(url: String, json: String, client: OkHttpClient = quick): JsonElement? = withContext(Dispatchers.IO) { runCatching {
+    /** [orNotFound]: a "not found" answer's body counts too. */
+    suspend fun postJson(url: String, json: String, client: OkHttpClient = quick, orNotFound: Boolean = false): JsonElement? = withContext(Dispatchers.IO) { runCatching {
         val req = Request.Builder().url(url)
             .header("Accept", "application/json")
             .post(json.toRequestBody("application/json".toMediaType())).build()
         client.newCall(req).await().use { r ->
-            if (!r.isSuccessful) return@use null
-            val body = withContext(Dispatchers.IO) { r.body?.string() } ?: return@use null
+            if (!r.isSuccessful && !(orNotFound && r.code == 404)) return@use null
+            val body = withContext(Dispatchers.IO) { r.body?.readLimited(4L shl 20) } ?: return@use null
             LenientJson.parseToJsonElement(body)
         }
     }.getOrNull() }
@@ -73,7 +80,7 @@ class AddonClient(manifestUrl: String) {
         var s = manifestUrl.trim()
         if (s.startsWith("stremio://")) s = "https://" + s.removePrefix("stremio://")
         s = s.removeSuffix("/manifest.json").trimEnd('/')
-        if (!(s.startsWith("http://") || s.startsWith("https://")) || s.length < 10) throw AddonException.BadUrl(manifestUrl)
+        if (!(s.startsWith("http://") || s.startsWith("https://")) || s.length < 10) throw AddonException.BadUrl()
         base = s
     }
 
@@ -84,7 +91,7 @@ class AddonClient(manifestUrl: String) {
         val req = Request.Builder().url(base + path).build()
         return with(Http) { Http.client.newCall(req).await() }.use { r ->
             if (!r.isSuccessful) throw AddonException.Http(r.code, path)
-            val body = withContext(Dispatchers.IO) { r.body?.string() ?: "{}" }
+            val body = withContext(Dispatchers.IO) { r.body?.readLimited(if (path.startsWith("/manifest")) 2L shl 20 else 12L shl 20) ?: "{}" }
             withContext(parseOn) { LenientJson.parseToJsonElement(body) as JsonObject }
         }
     }
@@ -124,11 +131,11 @@ class AddonClient(manifestUrl: String) {
             .replace("+", "%20").replace("%21", "!").replace("%27", "'")
             .replace("%28", "(").replace("%29", ")").replace("%7E", "~").replace("%3A", ":")
 
-        /** Drops AIOStreams' error stand-ins; when that leaves nothing, the catalog failed. */
+        /** Drops AIOStreams' error stand-ins and repeated titles; when only stand-ins came, the catalog failed. */
         fun realTitles(metas: List<Meta>): List<Meta> {
             val real = metas.filter { it.upstreamError == null }
             if (real.isEmpty()) metas.firstNotNullOfOrNull { it.upstreamError }?.let { throw it }
-            return real
+            return real.distinctBy { it.id }
         }
     }
 }

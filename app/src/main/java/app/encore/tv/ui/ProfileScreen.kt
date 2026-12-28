@@ -1,6 +1,7 @@
 package app.encore.tv.ui
 
 import androidx.activity.compose.BackHandler
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.ui.input.key.KeyEventType
@@ -193,7 +194,7 @@ private fun Avatar(name: String, color: Color, onClick: () -> Unit, modifier: Mo
             }
         }
         if (name.isNotEmpty()) Text(name, Modifier.padding(top = 10.dp), color = Color.White.copy(0.62f + 0.38f * lift), fontSize = 17.sp,
-            fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            fontWeight = FontWeight.SemiBold, maxLines = if (focused) 2 else 1, textAlign = androidx.compose.ui.text.style.TextAlign.Center, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
     }
 }
 
@@ -210,19 +211,27 @@ private fun Unlock(store: ProfileStore, profile: Profile, onCancel: () -> Unit, 
         now = System.currentTimeMillis()
     }
     val locked = now < lockedUntil
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var verifying by remember { mutableStateOf(false) }
     PinPad(
         title = "Enter the PIN for ${profile.name}",
         error = if (locked) "Too many wrong PINs. Try again in ${(lockedUntil - now) / 1000 + 1} s." else error,
-        enabled = !locked,
+        enabled = !locked && !verifying,
         onCancel = onCancel,
     ) { pin ->
-        if (store.verify(profile, pin)) {
-            wrongTries.remove(profile.id)
-            onUnlocked()
-        } else {
-            val tries = (wrongTries[profile.id]?.first ?: 0) + 1
-            wrongTries[profile.id] = if (tries >= 5) 0 to System.currentTimeMillis() + 30_000 else tries to 0L
-            error = "That's not the right PIN."
+        if (verifying) return@PinPad
+        verifying = true
+        scope.launch {
+            val valid = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { store.verify(profile, pin) }
+            verifying = false
+            if (valid) {
+                wrongTries.remove(profile.id)
+                onUnlocked()
+            } else {
+                val tries = (wrongTries[profile.id]?.first ?: 0) + 1
+                wrongTries[profile.id] = if (tries >= 5) 0 to System.currentTimeMillis() + 30_000 else tries to 0L
+                error = "That's not the right PIN."
+            }
         }
     }
 }
@@ -236,6 +245,7 @@ private sealed class PinStage {
 private fun Editor(state: AppState, profile: Profile?, canCancel: Boolean, onDone: () -> Unit) {
     val store = state.profiles
     var name by remember { mutableStateOf(profile?.name ?: "") }
+    var shareAddon by remember { mutableStateOf(false) }
     /** The PIN to save: null = unchanged, "" = remove it. */
     var newPin by remember { mutableStateOf<String?>(null) }
     var stage by remember { mutableStateOf<PinStage?>(null) }
@@ -269,22 +279,42 @@ private fun Editor(state: AppState, profile: Profile?, canCancel: Boolean, onDon
     // Type a name first; once there is one (e.g. back from the PIN pad), land on Save rather than reopening the keyboard.
     LaunchedEffect(Unit) { runCatching { if (name.isBlank()) focus.requestFocus() else saveFocus.requestFocus() } }
 
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var saving by remember { mutableStateOf(false) }
+    BackHandler(enabled = saving) {}
     fun save() {
+        if (saving) return
         if (name.isBlank()) { error = "Give the profile a name."; return }
-        if (profile == null) {
-            val p = state.createProfile(name, newPin?.ifEmpty { null })
-            if (avatar != null) store.setAvatar(p.id, avatar)
-            // The first profile on a fresh install opens straight away.
-            if (store.profiles.size == 1) state.selectProfile(p)
-        } else {
-            store.rename(profile.id, name)
-            store.setAvatar(profile.id, avatar)
-            newPin?.let { store.setPassword(profile.id, it.ifEmpty { null }) }
+        saving = true
+        val title = name
+        val pin = newPin
+        val picture = avatar
+        val inherit = shareAddon
+        scope.launch {
+            try {
+                val created = kotlinx.coroutines.withContext(app.encore.tv.store.WatchStore.storage) {
+                    if (profile == null) {
+                        state.createProfile(title, pin?.ifEmpty { null }, inherit).also {
+                            if (picture != null) store.setAvatar(it.id, picture)
+                        }
+                    } else {
+                        store.rename(profile.id, title)
+                        store.setAvatar(profile.id, picture)
+                        pin?.let { store.setPassword(profile.id, it.ifEmpty { null }) }
+                        null
+                    }
+                }
+                if (created != null && store.profiles.size == 1) state.selectProfile(created)
+                onDone()
+            } catch (_: java.io.IOException) {
+                error = "Couldn't save this profile. Check free space and try again."
+            } finally {
+                saving = false
+            }
         }
-        onDone()
     }
 
-    Column(Modifier.width(620.dp)) {
+    Column(Modifier.width(620.dp).onPreviewKeyEvent { saving }) {
         Text(
             when { profile != null -> "Edit ${profile.name}"; store.profiles.isEmpty() -> "Create your profile"; else -> "Add a profile" },
             color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.SemiBold,
@@ -313,7 +343,9 @@ private fun Editor(state: AppState, profile: Profile?, canCancel: Boolean, onDon
         error?.let { Text(it, color = errorColor, fontSize = 14.sp, modifier = Modifier.padding(top = 10.dp)) }
         Spacer(Modifier.height(20.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            PillButton("Save", { save() }, Modifier.focusRequester(saveFocus), primary = true)
+            if (profile == null && state.canShareAddon) PillButton(
+                if (shareAddon) "Share last addon ✓" else "Share last addon", { shareAddon = !shareAddon })
+            PillButton(if (saving) "Saving…" else "Save", { save() }, Modifier.focusRequester(saveFocus), primary = true)
             PillButton(if (hasPin) "Change PIN" else "Set PIN", { stage = PinStage.Choose })
             if (hasPin) PillButton("Remove PIN", { newPin = "" })
             if (profile != null) PillButton(if (confirmDelete) "Press again to delete" else "Delete", {
