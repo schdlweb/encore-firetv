@@ -729,6 +729,20 @@ fun PlayerScreen(state: AppState, req: PlaybackRequest) {
     var skipLabel by remember { mutableStateOf("") }
     LaunchedEffect(skipPrompt) { skipPrompt?.let { skipLabel = it.buttonTitle } }
 
+    // The title's logo, for the controls. Readied once there's a picture (or the controls are up sooner), so
+    // it takes nothing from starting; on the next episode it's there already. If it can't be had, it's asked
+    // for again when the controls next open.
+    val logoUrl = remember(req) { meta.logo ?: state.knownMeta(meta.type, meta.id)?.logo }
+    var logo by remember(req) { mutableStateOf(logoUrl?.let(TitleLogos::ready)) }
+    val logoDue = firstFrame || controls
+    LaunchedEffect(logoUrl, logoDue) {
+        if (logoUrl == null || !logoDue) return@LaunchedEffect
+        while (logo == null) {
+            logo = TitleLogos.load(ctx, logoUrl)
+            if (logo == null) androidx.compose.runtime.snapshotFlow { controls }.run { first { !it }; first { it } }
+        }
+    }
+
     // "Buffering…" only for a real wait: not for a blip, nor for the previews while scrubbing.
     var showBuffering by remember { mutableStateOf(false) }
     val waiting = (firstFrame || req.replacing) && buffering && scrubOrigin == null
@@ -920,6 +934,7 @@ fun PlayerScreen(state: AppState, req: PlaybackRequest) {
                     add(Option("Info", Icons.Outlined.Info, returnFor(Panel.INFO)) { panel = Panel.INFO })
                 },
                 dimmed = panel != null,
+                hasLogo = logoUrl != null, logo = logo,
             )
         }
 
@@ -1059,16 +1074,21 @@ internal fun Controls(
     scrubTarget: Long? = null,
     scrubOrigin: Long? = null,
     trick: Int = 0,
+    /** The title has a logo, whether or not it's loaded yet. */
+    hasLogo: Boolean = false,
+    logo: TitleLogo? = null,
 ) {
     Box(Modifier.fillMaxSize()) {
         Column(
-            Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color.Black.copy(0.7f), Color.Transparent)))
+            // With a logo the episode line sits lower, so the shade holds on for longer.
+            Modifier.fillMaxWidth().background(if (hasLogo) Brush.verticalGradient(0f to Color.Black.copy(0.7f), 0.7f to Color.Black.copy(0.45f), 1f to Color.Transparent)
+                else Brush.verticalGradient(listOf(Color.Black.copy(0.7f), Color.Transparent)))
                 .padding(horizontal = 40.dp, vertical = 26.dp),
         ) {
             Row(verticalAlignment = Alignment.Top) {
                 Column(Modifier.weight(1f)) {
-                    Text(title, color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                    Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                    PlayerTitle(title, hasLogo, logo)
+                    Row(Modifier.padding(top = if (hasLogo) 8.dp else 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                         subtitle?.let {
                             Text(it, Modifier.weight(1f, fill = false), color = Color.White.copy(0.75f), fontSize = 14.sp, fontWeight = FontWeight.Medium,
                                 maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)

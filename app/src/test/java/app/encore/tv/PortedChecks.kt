@@ -91,6 +91,10 @@ class PortedChecks {
         assertEquals(listOf("Show.S01E01.A.mkv", "Show.S02E01.mkv"), rank(listOf(a, wrongSeason), StreamChoice(ep.id, url = wrongSeason.url)))
         assertEquals(listOf("Show.S01E01.A.mkv", "Show.S01E01.B.mkv"), rank(listOf(a, a, torrentOnly, b)))
         assertEquals(emptyList<String>(), rank(emptyList()))
+        // Where the release came from doesn't count: the addon's order stays.
+        val sources = listOf("HDTV", "WEBRip", "BluRay", "WEB-DL", "REMUX").map { stream("Show.S01E01.$it.mkv", size = 1_500_000_000) }
+        assertEquals(sources.map { it.filename }, rank(sources))
+        assertEquals(sources.reversed().map { it.filename }, rank(sources.reversed()))
     }
 
     @Test fun manifestUrls() {

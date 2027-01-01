@@ -22,7 +22,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -38,6 +41,8 @@ import androidx.compose.ui.input.key.nativeKeyCode
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -70,8 +75,9 @@ private fun Eyebrow(text: String, color: Color = Theme.accent) =
 
 @Composable
 private fun ShowTitle(meta: Meta, width: Dp) {
-    if (meta.logo != null) RemoteImage(meta.logo, Modifier.size(width, width * 0.36f), widthPx = 700,
-        contentScale = ContentScale.Fit, alignment = Alignment.BottomStart, fallback = null)
+    var failed by remember(meta.logo) { mutableStateOf(false) }
+    if (meta.logo != null && !failed) RemoteImage(meta.logo, Modifier.size(width, width * 0.36f).semantics { contentDescription = meta.name }, widthPx = 700,
+        contentScale = ContentScale.Fit, alignment = Alignment.BottomStart, fallback = null, onFailed = { failed = true })
     else Text(meta.name, color = Color.White, fontSize = 32.sp, fontWeight = FontWeight.Black, maxLines = 2, modifier = Modifier.widthIn(max = 440.dp))
 }
 

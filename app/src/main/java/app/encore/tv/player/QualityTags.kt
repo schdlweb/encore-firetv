@@ -7,7 +7,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import app.encore.tv.addon.StreamItem
 
-/** Short labels for what's actually playing, e.g. 4K · Dolby Vision · BluRay · 5.1 (Mac: qualityTags). */
+/** Short labels for what's actually playing, e.g. 4K · Dolby Vision · 5.1 (Mac: qualityTags). */
 @OptIn(UnstableApi::class)
 fun qualityTags(video: Format?, audio: Format?, stream: StreamItem): List<String> = buildList {
     if (video != null && video.width > 0) {
@@ -27,7 +27,6 @@ fun qualityTags(video: Format?, audio: Format?, stream: StreamItem): List<String
         video.colorInfo?.colorTransfer == C.COLOR_TRANSFER_ST2084 -> add("HDR10")
         video.colorInfo?.colorTransfer == C.COLOR_TRANSFER_HLG -> add("HLG")
     }
-    stream.sourceTag?.let { add(it) }
     if (audio != null) {
         val mime = audio.sampleMimeType.orEmpty()
         val file = listOfNotNull(stream.filename, stream.description, stream.title).joinToString(" ")

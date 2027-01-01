@@ -48,6 +48,7 @@ The one thing outside this folder is adb's key in `~/.android`; delete that fold
   ported as-is (`app/src/main/java/app/encore/tv/addon/`). Ported tests: `./gradlew testDebugUnitTest`.
 - Player: ExoPlayer with hardware 4K/HDR/Dolby Vision, FFmpeg fallback for DTS/TrueHD audio, audio and
   subtitle tracks (remembered per title), addon subtitles, next episode.
+  - The controls show the title's logo, or its name when there's no logo, it can't be loaded or it's too dark to read.
   - ASS/SSA subtitles are drawn by libass (`io.github.peerless2012:ass-media`) with full styling and the MKV's
     embedded fonts.
   - Original-language audio (Wikidata, like the Mac app), then your own language list.

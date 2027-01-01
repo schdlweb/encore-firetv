@@ -16,8 +16,8 @@ android {
         applicationId = "app.encore.tv"
         minSdk = 26 // Fire OS 7+; the 4K Plus runs Fire OS 8 (API 30)
         targetSdk = 34
-        versionCode = 22
-        versionName = "0.3.19"
+        versionCode = 24
+        versionName = "0.3.21"
         ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") } // Fire TV hardware; drops x86 native libs
     }
 

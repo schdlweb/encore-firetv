@@ -37,12 +37,15 @@ class PlayerChecks {
     }
 
     @Test fun tags() {
-        assertEquals(listOf("4K", "HDR10", "Remux", "7.1"), qualityTags(video(3840, 1600, C.COLOR_TRANSFER_ST2084), audio(8, MimeTypes.AUDIO_DTS_HD), stream("A.2160p.BluRay.REMUX.mkv")))
-        assertEquals(listOf("4K", "Dolby Vision", "WEB-DL", "Atmos"), qualityTags(video(3840, 2160, mime = MimeTypes.VIDEO_DOLBY_VISION), audio(6), stream("A.2160p.WEB-DL.DDP5.1.Atmos.mkv")))
+        assertEquals(listOf("4K", "HDR10", "7.1"), qualityTags(video(3840, 1600, C.COLOR_TRANSFER_ST2084), audio(8, MimeTypes.AUDIO_DTS_HD), stream("A.2160p.BluRay.REMUX.mkv")))
+        assertEquals(listOf("4K", "Dolby Vision", "Atmos"), qualityTags(video(3840, 2160, mime = MimeTypes.VIDEO_DOLBY_VISION), audio(6), stream("A.2160p.WEB-DL.DDP5.1.Atmos.mkv")))
         assertEquals(listOf("1080p", "5.1"), qualityTags(video(1920, 800), audio(6), stream("A.mkv")))
         assertEquals(listOf("720p"), qualityTags(video(1280, 720), audio(2, MimeTypes.AUDIO_AAC), stream("Webster.mkv")))
-        assertEquals(listOf("480p", "HDTV"), qualityTags(video(720, 480), null, stream("A.HDTV.mkv")))
+        assertEquals(listOf("480p"), qualityTags(video(720, 480), null, stream("A.HDTV.mkv")))
         assertEquals(emptyList<String>(), qualityTags(null, null, stream("A.mkv")))
+        // Where the release came from isn't shown, even when it's all that's known.
+        for (source in listOf("REMUX", "BluRay", "BDRip", "WEB-DL", "WEBRip", "HDTV", "WEB"))
+            assertEquals(source, emptyList<String>(), qualityTags(null, null, stream("A.$source.mkv")))
     }
 
     private val format = "Format: Name, Fontname, Fontsize, OutlineColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow"

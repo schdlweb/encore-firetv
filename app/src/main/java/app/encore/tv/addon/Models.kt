@@ -344,15 +344,6 @@ private val dvRegex = Regex("""(?i)(\bDV\b|\bDoVi\b|Dolby[ ._-]?Vision)""")
 private val hdrRegex = Regex("""(?i)\bHDR(10)?(\+|Plus)?\b""")
 private val extraRegex = Regex("""(?i)(\b(OVA|OAD|ONA|NCOP|NCED|SP\d{0,2}|Specials?|Extras?|Bonus|Recap|Menu|PV)\b|Picture[ ._-]?Drama|Creditless)""")
 
-private val sourceKinds = listOf(
-    Regex("""(?i)\bremux\b""") to "Remux",
-    Regex("""(?i)\b(blu-?ray|bdrip|brrip|bd)\b""") to "BluRay",
-    Regex("""(?i)\bweb-?dl\b""") to "WEB-DL",
-    Regex("""(?i)\bweb-?rip\b""") to "WEBRip",
-    Regex("""(?i)\bhdtv\b""") to "HDTV",
-    Regex("""(?i)\bweb\b""") to "WEB",
-)
-
 data class StreamItem(
     val name: String?,
     val title: String?,
@@ -389,13 +380,6 @@ data class StreamItem(
 
     /** Whether this looks like an OVA/special/extra rather than a regular episode. */
     val looksLikeExtra get() = isExtraName(listOfNotNull(filename, description, title).joinToString(" "))
-
-    /** Where the release came from, e.g. "BluRay". */
-    val sourceTag: String?
-        get() {
-            val text = listOfNotNull(filename, description, title).joinToString(" ")
-            return sourceKinds.firstOrNull { it.first.containsMatchIn(text) }?.second
-        }
 
     /** Name and first detail line on one line, for status text. */
     val oneLine: String
